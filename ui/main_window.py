@@ -45,6 +45,7 @@ from ui.panels.softstart_panel import SoftstartPanel
 from ui.panels.twin_param_panel import TwinParamPanel
 from ui.panels.fault_info_panel import FaultInfoPanel
 from ui.panels.bode_sweep_panel import BodeSweepPanel
+from ui.panels.motor3d_panel import Motor3DPanel
 from ui.panels.debug_plot_window import DebugPlotWindow
 from ui.csv_load_dialog import CsvLoadDialog
 from ui.can_device_manager import CanDeviceManagerDialog
@@ -337,6 +338,8 @@ class MainWindow(QMainWindow):
         self._twin_param_panel = TwinParamPanel()
         self._fault_info_panel = FaultInfoPanel()
         self._bode_panel = BodeSweepPanel(self._client)
+        # 三维关节模型: 外壳/转子/输出端按减速比联动, 数据来自通用反馈流
+        self._motor3d_panel = Motor3DPanel()
         self._log_panel = LogPanel()
         self._log_panel_visible = True
 
@@ -379,6 +382,8 @@ class MainWindow(QMainWindow):
             tabs.addTab(self._plot_panel, "实时曲线")
         if ff.is_enabled("bode_sweep"):
             tabs.addTab(self._bode_panel, "Bode 扫频")
+        if ff.is_enabled("motor3d_view"):
+            tabs.addTab(self._motor3d_panel, "三维模型")
         self._tabs = tabs
         # 固件/协议版本显示: 一级 tab 行右上角(连接成功后由 _on_dev_info 填充)
         self._fw_ver_top = QLabel("")
@@ -3128,6 +3133,7 @@ class MainWindow(QMainWindow):
             self._power_panel.feed_batch(batch)
             last_fb = batch[-1]
             self._feedback_panel.update_feedback(last_fb)
+            self._motor3d_panel.update_feedback(last_fb)
             self._pid_panel.update_pid_observation(
                 last_fb, targets=self._pid_last_targets)
             # 实时故障解码: 故障上升沿才记入历史

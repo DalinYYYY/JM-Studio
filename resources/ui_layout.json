@@ -11,7 +11,7 @@
     "main_window": {
       "width": 2560,
       "height": 1369,
-      "x": 0,
+      "x": 8,
       "y": -8
     },
     "right_splitter": [
@@ -55,6 +55,7 @@
     },
     "plot": {
       "window_points": 10000,
+      "buffer_points": 300000,
       "follow": true,
       "auto_y": false,
       "current_visibility": {
@@ -272,7 +273,8 @@
     "fault_info": {
       "disable_mask": 0,
       "current_tab": 0,
-      "auto_refresh": true
+      "auto_refresh": true,
+      "background_capture": true
     },
     "bode_sweep": {
       "test_mode": 1,

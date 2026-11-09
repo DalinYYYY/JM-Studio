@@ -10,6 +10,7 @@
     "state_machine": true,
     "waveform_plot": true,
     "bode_sweep": false,
+    "motor3d_view": true,
     "fault_info": true,
     "virtual_twin": false,
     "log_panel": true

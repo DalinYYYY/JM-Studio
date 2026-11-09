@@ -3,8 +3,8 @@
 # 在 PyInstaller 默认收集基础上, 对 binaries/datas 做二次过滤:
 #   1. 剔除未使用的 Qt 模块 DLL 及其插件(opengl32sw 软件GL回退、Qt6Pdf/Network/Test...)
 #   2. 精简 Qt 翻译, 仅保留 zh_CN / zh_TW / en
-# 主程序仅用 QtWidgets/Core/Gui/OpenGLWidgets, 且 pyqtgraph 走 QPainter 渲染,
-# 不依赖软件 OpenGL, 故这些剔除项不构成硬依赖(均已核对导入表)。
+# 主程序以 QtWidgets 为主, pyqtgraph 走 QPainter 渲染; 三维模型页额外用到
+# QtQuick/QtQuick3D(QQuickWidget 嵌入 View3D), 因此不能像以前那样排除 QML 模块。
 import glob
 import json
 import os
@@ -50,6 +50,18 @@ with open(os.path.join(_RES_USE, 'feature_flags.json'), encoding='utf-8') as _fl
     if json.load(_flags).get('features', {}).get('can_transport') is not True:
         raise SystemExit('Windows release must enable can_transport')
 _datas = [(_RES_USE, 'resources')]
+# 三维模型页: QML 场景本源文件
+_datas.append((os.path.join(_ROOT, 'ui', 'qml'), 'ui/qml'))
+# QtQuick3D 走的是 QML 模块(qquick3dplugin.dll 等), PyInstaller 不会自动收,
+# 缺了会在 import QtQuick3D 时报 "module is not installed"
+import PyQt6 as _pyqt6
+_qt_qml = os.path.join(os.path.dirname(_pyqt6.__file__), 'Qt6', 'qml')
+for _mod in ('QtQuick3D', 'QtQuick', 'QtQml'):
+    _src = os.path.join(_qt_qml, _mod)
+    if os.path.isdir(_src):
+        _datas.append((_src, os.path.join('PyQt6', 'Qt6', 'qml', _mod)))
+    else:
+        print('[spec] missing Qt qml module: %s' % _src)
 for _distribution in ('python-can', 'pyserial', 'PyQt6', 'pyqtgraph', 'numpy'):
     _datas += copy_metadata(_distribution)
 
@@ -57,7 +69,9 @@ for _distribution in ('python-can', 'pyserial', 'PyQt6', 'pyqtgraph', 'numpy'):
 # python-can 按需动态导入后端模块(can/interface.py 的 importlib.import_module),
 # PyInstaller 静态分析不可见, 必须显式收集; 缺失时 CAN 通道扫描为空且无法打开总线。
 # 当前仅用 PCAN 硬件; 换其他硬件(socketcan/vector/...)时需同步追加对应后端。
-hiddenimports = ['serial.tools.list_ports', 'PyQt6.sip', 'PyQt6.QtOpenGLWidgets']
+hiddenimports = ['serial.tools.list_ports', 'PyQt6.sip', 'PyQt6.QtOpenGLWidgets',
+                 'PyQt6.QtQml', 'PyQt6.QtQuick', 'PyQt6.QtQuickWidgets',
+                 'PyQt6.QtQuick3D']
 hiddenimports += collect_submodules('pyqtgraph', filter=lambda name: not name.startswith(
     ('pyqtgraph.examples', 'pyqtgraph.tests', 'pyqtgraph.jupyter')))
 hiddenimports += ['serial.serialwin32', 'serial.tools.list_ports_windows']
@@ -67,8 +81,8 @@ hiddenimports += collect_submodules('can.interfaces.virtual')
 
 # 未使用的 Qt 模块(排除 .pyd 包装), 与 CLI 一致
 excludes = [
-    'PyQt6.QtPdf', 'PyQt6.QtNetwork', 'PyQt6.QtTest', 'PyQt6.QtQml',
-    'PyQt6.QtQuick', 'PyQt6.QtWebEngineCore', 'PyQt6.QtWebEngineWidgets',
+    'PyQt6.QtPdf', 'PyQt6.QtNetwork', 'PyQt6.QtTest',
+    'PyQt6.QtWebEngineCore', 'PyQt6.QtWebEngineWidgets',
     'PyQt6.QtSql', 'PyQt6.QtXml', 'PyQt6.QtMultimedia', 'PyQt6.QtPrintSupport',
     'PyQt6.QtConcurrent', 'PyQt6.QtBluetooth', 'PyQt6.QtNfc',
 ]

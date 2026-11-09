@@ -22,6 +22,7 @@ _DEFAULTS = {
     "state_machine": True,
     "waveform_plot": True,
     "bode_sweep": True,
+    "motor3d_view": True,
     "fault_info": True,
     "virtual_twin": True,
     "log_panel": True,

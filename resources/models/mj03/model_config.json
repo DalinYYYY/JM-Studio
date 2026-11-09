@@ -1,0 +1,35 @@
+{
+  "ratio": 19.6,
+  "direction": -1,
+  "z_up": false,
+  "clear_color": "#0B1018",
+  "camera": {
+    "distance": 0.24,
+    "yaw": -32,
+    "pitch": 16
+  },
+  "ground": {
+    "y": -0.001,
+    "scale": 0.0096
+  },
+  "parts": {
+    "housing": {
+      "file": "meshes/housing_mesh.mesh",
+      "color": "#7E8794",
+      "metalness": 0.2,
+      "roughness": 0.45
+    },
+    "rotor": {
+      "file": "meshes/rotor_mesh.mesh",
+      "color": "#2C7FA8",
+      "metalness": 0.25,
+      "roughness": 0.4
+    },
+    "output": {
+      "file": "meshes/output_mesh.mesh",
+      "color": "#C08A32",
+      "metalness": 0.3,
+      "roughness": 0.35
+    }
+  }
+}
