@@ -168,7 +168,7 @@ COMPAT_BIT_CODES = [
     (1,  0x2102, 'OVER_VOLTAGE',  '母线电压超过过压阈值'),
     (2,  0x2103, 'UNDER_VOLTAGE', '母线电压低于欠压阈值'),
     (10, 0x4106, 'OVER_SPEED',    '电机转速超过超速阈值'),
-    (11, 0x810A, 'NUMERIC',       '控制算法数值异常(NaN/Inf)'),
+    (11, 0x810A, 'NUMERIC',       '控制算法失控(电流持续偏离目标或NaN/Inf)'),
     (12, 0x3101, 'GATE_DRIVER',   '栅极驱动器 nFAULT 拉低'),
 ]
 
