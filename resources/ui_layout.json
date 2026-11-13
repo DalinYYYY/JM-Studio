@@ -11,7 +11,7 @@
     "main_window": {
       "width": 2560,
       "height": 1369,
-      "x": 8,
+      "x": 16,
       "y": -8
     },
     "right_splitter": [
@@ -29,7 +29,7 @@
     "layout_edit": true,
     "telemetry": {
       "mask": 3535,
-      "period_ms": 5
+      "period_ms": 2
     },
     "feedback_poll": {
       "enabled": true,
@@ -57,7 +57,7 @@
       "window_points": 10000,
       "buffer_points": 300000,
       "follow": true,
-      "auto_y": false,
+      "auto_y": true,
       "current_visibility": {
         "id": true,
         "id_ref": true,
@@ -131,10 +131,12 @@
       "bus_auto_power_y": true
     },
     "motion": {
-      "current_cmd": 20,
+      "current_cmd": 86,
       "fields": {
-        "vel_ref": 200.0
-      }
+        "pos": 0.1138
+      },
+      "cyclic_period_ms": 1.0,
+      "cyclic_from_current": true
     },
     "motor_param": {
       "column_widths": {

@@ -32,21 +32,21 @@
 30,变阻抗,0x38,Host->Motor,高级力控,{kp:f32;kd:f32;rate:f32},ACK,12,小端float,Nm·rad⁻¹/阻尼/s⁻¹,0x3800|ID,CAN需分包,CONTROL_MODE_VARIABLE_IMPEDANCE
 31,自适应重力补偿,0x39,Host->Motor,高级力控,{gain:f32},ACK,4,小端float,系数,0x3900|ID,gain[0:4],CONTROL_MODE_ADAPTIVE_GRAVITY_COMP
 32,落地缓冲,0x3A,Host->Motor,高级力控,{stiffness:f32;damp:f32},ACK,8,小端float,Nm·rad⁻¹/阻尼,0x3A00|ID,kp[0:4]kd[4:8],CONTROL_MODE_LANDING_BUFFER
-33,PVT插补,0x50,Host->Motor,轨迹同步,{pos:f32;vel:f32;time_ms:u32},ACK,12,小端混合,rad/rad·s⁻¹/ms,0x5000|ID,CAN需分包,CONTROL_MODE_PVT 点位时间插补
+33,PVT插补,0x50,Host->Motor,轨迹同步,{pos:f32;vel:f32;dt_ms:u16;seq:u8;flags:u8},ACK{status:u8}（每点）,12,小端混合,rad/rad·s⁻¹/ms,0x5000|ID,经典CAN多帧≤250Hz/FD单帧,协议1.16;8点队列;首点dt_ms=0/seq=0/flags=1/vel=0;后续dt_ms=1..65535/序号递增;终点flags=2且vel=0;乱序或溢出停车
 34,三次样条,0x51,Host->Motor,轨迹同步,{seg_idx:u16;coef[4]:f32},ACK,18,小端混合,样条系数,0x5100|ID,CAN需分包,CONTROL_MODE_CUBIC_SPLINE
 35,梯形轨迹,0x52,Host->Motor,轨迹同步,{target:f32;vmax:f32;acc:f32},ACK,12,小端float,rad/rad·s⁻¹/rad·s⁻²,0x5200|ID,CAN需分包,CONTROL_MODE_TRAPEZOIDAL_TRAJ
 36,S型轨迹,0x53,Host->Motor,轨迹同步,{target:f32;vmax:f32;acc:f32;jerk:f32},ACK,16,小端float,rad/v/a/jerk,0x5300|ID,CAN需分包,CONTROL_MODE_S_CURVE_TRAJ
 37,回零,0x54,Host->Motor,轨迹同步,{method:u8},ACK{status:u8=0},1,u8,回零方式,0x5400|ID,method[0],method=0按梯形轨迹运动到已有输出轴位置0 不重设零位 速度PID169 加减速取PP配置或默认1rad/s² ACK仅表示受理 method非0未实现
 38,CANopen同步,0x55,Host->Motor,轨迹同步,无,ACK,0,-,-,0x5500|ID,无,CONTROL_MODE_CANOPEN_SYNC SYNC对象
-39,EtherCAT CSP,0x56,Host->Motor,轨迹同步,{pos:f32},ACK,4,小端float,rad,0x5600|ID,pos[0:4],CONTROL_MODE_ETHERCAT_CSP 周期同步位置
-40,EtherCAT CSV,0x57,Host->Motor,轨迹同步,{vel:f32},ACK,4,小端float,rad/s,0x5700|ID,vel[0:4],CONTROL_MODE_ETHERCAT_CSV
-41,EtherCAT CST,0x58,Host->Motor,轨迹同步,{torque:f32},ACK,4,小端float,Nm,0x5800|ID,tq[0:4],CONTROL_MODE_ETHERCAT_CST
+39,EtherCAT CSP,0x56,Host->Motor,轨迹同步,{pos:f32},首帧ACK/周期无ACK,4,小端float,rad,0x5600|ID,pos[0:4],协议1.16 CONTROL_MODE_ETHERCAT_CSP 周期同步位置 首帧从当前位置开始;可追加vel_ff:f32组成8B;20ms无有效设定值停车;需显式STOP解除断流锁存
+40,EtherCAT CSV,0x57,Host->Motor,轨迹同步,{vel:f32},首帧ACK/周期无ACK,4,小端float,rad/s,0x5700|ID,vel[0:4],协议1.16 CONTROL_MODE_ETHERCAT_CSV 周期同步速度;可追加acc:f32组成8B;20ms无有效设定值停车;需显式STOP解除断流锁存
+41,EtherCAT CST,0x58,Host->Motor,轨迹同步,{torque:f32},首帧ACK/周期无ACK,4,小端float,Nm,0x5800|ID,tq[0:4],协议1.16 CONTROL_MODE_ETHERCAT_CST 周期同步力矩;可追加slope:f32组成8B;20ms无有效设定值停车;需显式STOP解除断流锁存
 42,轮廓位置PP,0x59,Host->Motor,轨迹同步,{flags:u8;pos:f32;profile_rev:u16;seq:u8},ACK,8,小端混合,rad,0x5900|ID,8B单帧;flags bit0相对 bit1 S曲线;配置由0x5F提交,CONTROL_MODE_PP
-43,轮廓速度PV,0x5A,Host->Motor,轨迹同步,{vel:f32;acc:f32;dec:f32;current_lim:f32},ACK,16,小端float,rad·s⁻¹/rad·s⁻²/A,0x5A00|ID,经典CAN可用8B短控制帧;旧12/13B兼容,CONTROL_MODE_PV 独立加减速与可选电流限幅
-44,轮廓力矩PT,0x5B,Host->Motor,轨迹同步,{torque:f32;slope:f32;current_lim:f32;vel_lim:f32},ACK,16,小端float,Nm/Nm·s⁻¹/A/rad·s⁻¹,0x5B00|ID,经典CAN可用8B短控制帧;监护上限0取电机默认,CONTROL_MODE_PT
+43,轮廓速度PV,0x5A,Host->Motor,轨迹同步,{vel:f32;acc:f32;dec:f32;current_lim:f32},ACK,8/12/13/16,小端float,rad·s⁻¹/rad·s⁻²/A,0x5A00|ID,经典CAN可用8B短控制帧;旧12/13B兼容,CONTROL_MODE_PV 独立加减速与可选电流限幅
+44,轮廓力矩PT,0x5B,Host->Motor,轨迹同步,{torque:f32;slope:f32;current_lim:f32;vel_lim:f32},ACK,8/12/16,小端float,Nm/Nm·s⁻¹/A/rad·s⁻¹,0x5B00|ID,经典CAN可用8B短控制帧;监护上限0取电机默认,CONTROL_MODE_PT
 45,电子齿轮,0x5C,Host->Motor,轨迹同步,{ratio_num:i32;ratio_den:i32},ACK,8,小端i32,齿轮比,0x5C00|ID,num[0:4]den[4:8],CONTROL_MODE_ELECTRONIC_GEAR
 46,电子凸轮,0x5D,Host->Motor,轨迹同步,{cam_table_id:u16},ACK,2,小端u16,表索引,0x5D00|ID,id[0:2],CONTROL_MODE_ELECTRONIC_CAM
-130,轮廓参数配置,0x5F,Host->Motor,协议配置,{op:u8;field:u8;token:u16;value:f32},按op返回3/4/5/8B,1/2/3/8,小端混合,运行期参数,0x5F00|ID,经典CAN单帧;WRITE=8B COMMIT=3B READ=2B STATUS=1B ABORT=3B,配置不触发运动也不写入Flash
+130,轮廓参数配置,0x5F,Host->Motor,轨迹配置,{op:u8;field:u8;token:u16;value:f32},按op返回3/4/5/8B,1/2/3/8,小端混合,运行期参数,0x5F00|ID,经典CAN单帧;WRITE=8B COMMIT=3B READ=2B STATUS=1B ABORT=3B,配置不触发运动也不写入Flash
 47,被动恒转矩,0x60,Host->Motor,对拖台负载,{t_set:f32},ACK,4,小端float,Nm,0x6000|ID,t_set[0:4],CONTROL_MODE_PASSIVE_TORQUE 制动转矩设定 方向跟随转速 静止时输出0
 48,动态转矩,0x61,Host->Motor,对拖台负载,{waveform:u8;flags:u8;reserved:u16;amp:f32;freq:f32;bias:f32;duration:f32},ACK,20,小端混合,Nm/Hz/Nm/s,0x6100|ID,CAN需分包,CONTROL_MODE_DYNAMIC_TORQUE waveform:0=阶跃1=正弦2=方波3=单脉冲;flags.bit0=被动方向;duration=0连续
 49,平方转矩负载,0x62,Host->Motor,对拖台负载,{k:f32},ACK,4,小端float,N·m·s²/rad²,0x6200|ID,k[0:4],CONTROL_MODE_QUADRATIC_LOAD 风机水泵类 T=-sign(ω)·k·ω²
@@ -58,7 +58,7 @@
 55,脉冲方向,0x70,Host->Motor,特殊应用,{pulse_per_rev:u32},ACK,4,小端u32,脉冲/转,0x7000|ID,ppr[0:4],CONTROL_MODE_STEP_DIR
 56,模拟量输入,0x71,Host->Motor,特殊应用,{ch:u8;scale:f32},ACK,5,小端混合,通道/系数,0x7100|ID,ch[0]scale[1:5],CONTROL_MODE_ANALOG_INPUT
 57,PWM输入,0x72,Host->Motor,特殊应用,{min_us:u16;max_us:u16},ACK,4,小端u16,us,0x7200|ID,min[0:2]max[2:4],CONTROL_MODE_PWM_INPUT
-58,点动,0x73,Host->Motor,特殊应用,{dir:i8;speed:f32;acc:f32;dec:f32},ACK,13,小端混合,方向/rad·s⁻¹/rad·s⁻²,0x7300|ID,经典CAN自动分包;dir=0松开减速,CONTROL_MODE_JOG 扩展载荷在线更新acc/dec
+58,点动,0x73,Host->Motor,特殊应用,{dir:i8;speed:f32;acc:f32?;dec:f32?},ACK,5/13,小端混合,方向/rad·s⁻¹/rad·s⁻²,0x7300|ID,dir=0松开减速;扩展载荷可在线更新acc/dec,CONTROL_MODE_JOG
 59,安全示教,0x74,Host->Motor,特殊应用,无,ACK,0,-,-,0x7400|ID,无,CONTROL_MODE_SAFE_TEACH
 60,老化测试,0x75,Host->Motor,测试,{cycles:u32},ACK,4,小端u32,次数,0x7500|ID,cyc[0:4],CONTROL_MODE_TEST_AGING
 61,扫频测试,0x76,Host->Motor,测试,{control:u8;point_cfg:u8;f_start_x10:u16;f_end_x10:u16;amp_raw:u16;bias_raw:i16;format_tag:u16},{session_id:u16;point_count:u16;duration_x100:u32},12,小端整数,模式相关,0x7600|ID,12B整数格式;bias为直流偏置;UART优先;经典CAN走分包;8B格式兼容;可选旧12B浮点,CONTROL_MODE_TEST_SWEEP_FREQ
@@ -124,9 +124,11 @@
 121,电机配置重新标定复位,0xEC,Host->Motor,电机配置,无,ACK{status:u8},0,-,-,0xEC00|ID,无,清除is_calibrated+编码器字段(enc_offset/elec_angle_bias/enc_direction) 保留电气字段和限幅字段 仅清RAM需随后发0xEA固化 依赖USE_DEV_FLASH
 122,设置CAN_ID,0xF0,Host->Motor,CAN管理,{new_id:u8},ACK{new_id:u8;restart_required:u8},1,u8,1~127,0xF000|ID,nid[0],原子写入motor_info Flash ACK仍使用旧ID 重启后生效
 123,设置波特率,0xF1,Host->Motor,CAN管理,{baud_code:u8},ACK,1,u8,枚举,0xF100|ID,baud[0],0=1M 1=500K 2=250K 3=125K
-124,广播同步,0xF2,Host->All,CAN管理,无,无,0,-,-,0xF200|0x00,无,ID=0广播 所有电机同步执行缓存指令
+124,广播同步,0xF2,Host->All,CAN管理,无或{counter:u8},无,0或1,-,-,0xF200|0x00,无,0x80兼容别名;无ACK;默认立即模式仅计数;MOTOR_CYCLIC_SYNC_MODE=1时锁存最新暂存值
 125,设置FD模式,0xF3,Host->Motor,CAN管理,{enable:u8},ACK{ack_enable:u8;cap:u8},1,u8,0/1,0xF300|ID,enable[0],运行期切换CAN FD模式;ack_enable=实际模式(0=经典/1=FD);cap=硬件能力0/1;上电默认经典;ACK用旧模式发出后才切换;UART返回cap=0
 126,CAN-DI发现,0xF4,Both,CAN管理,{protocol_version:u8;round_id:u8;slot_exp:u8;slot_ms:u8;nonce:u32},{can_di56:bytes7;guard:u8},8,小端混合,广播ID=0,0xF400|ID,请求参数或DI[0:7]+guard[7],请求使用ID=0;设备按UID+nonce派生时隙;响应使用当前ID;始终单帧
 127,按CAN-DI设置ID,0xF5,Both,CAN管理,{can_di56:bytes7;new_id:u8},{can_di56:bytes7;status:u8},8,字节数组,ID 1~127,0xF500|ID,DI[0:7]+new_id/status[7],请求使用ID=0;仅DI匹配设备响应;Flash成功后立即切换运行时ID
 128,按CAN-DI识别设备,0xF6,Both,CAN管理,{can_di56:bytes7;duration_100ms:u8},{can_di56:bytes7;status:u8},8,字节数组,0~255,0xF600|ID,DI[0:7]+duration/status[7],请求使用ID=0;仅DI匹配设备触发指示并响应
 129,错误应答(NACK),0xFE,Motor->Host,通用,-,{cmd:u8;err_code:u8},2,小端,错误码,0xFE00|ID,cmd[0]err[1],任意命令失败时返回
+130,齿槽补偿结果,0x99,Both,校准,{op:u8;data:bytes},{op|0x80:u8;version:u8;data:bytes},可变,小端,1008点 int16 mA;source=0已保存/1候选,0x9900|ID,大载荷沿用CAN分包,协议1.15;INFO/READ/ARM/COMMIT/DISCARD;保存仅IDLE;详见.doc/cogging_review_20261016/README.md
+132,周期同步,0x80,Host->All,多电机同步,无或{counter:u8},无,0或1,u8,0..255,0x8000|0x00,counter[0]或空,协议1.16;无ACK;缓存模式锁存;0xF2兼容别名;重复counter不重放设定值

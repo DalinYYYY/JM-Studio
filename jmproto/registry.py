@@ -132,6 +132,13 @@ def _parse_payload_desc(desc: str, warnings=None):
 def validate_motion_values(cmd: int, values: dict) -> None:
     """校验交接模式的载荷语义，避免把会被固件拒绝的指令发到电机。"""
     cmd = int(cmd)
+    from .cyclic import CYCLIC_CMDS, pack_setpoint, pack_pvt_point
+    if cmd in CYCLIC_CMDS:
+        pack_setpoint(cmd, values)
+        return
+    if cmd == JmCmd.PVT:
+        pack_pvt_point(values)
+        return
     if cmd == JmCmd.CALIB_LEVEL5:
         try:
             submode = float(values.get('submode', 0))
@@ -490,6 +497,11 @@ class ProtocolRegistry:
     # ---------------- 打包 ----------------
     def pack_command(self, cmd: int, values: dict) -> bytes:
         """按命令的 fields 顺序打包载荷(values: {字段名: 数值}); 固定字段用其默认值"""
+        from .cyclic import CYCLIC_CMDS, pack_setpoint, pack_pvt_point
+        if cmd in CYCLIC_CMDS:
+            return pack_setpoint(cmd, values)
+        if cmd == JmCmd.PVT:
+            return pack_pvt_point(values)
         if cmd == JmCmd.POSITION_CONFIG:
             from .position_config import pack_request
             return pack_request(values.get('op', 0), values.get('value', 0))

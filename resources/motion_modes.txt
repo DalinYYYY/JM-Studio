@@ -48,15 +48,15 @@ MIT控制       = True   # 0x13
 落地缓冲      = False   # 0x3A
 
 # ---- 轨迹同步 0x50~0x5D ----
-PVT插补       = False   # 0x50
+PVT插补       = True   # 0x50
 三次样条      = False   # 0x51
 梯形轨迹      = False   # 0x52
 S型轨迹       = False   # 0x53
 回零          = True   # 0x54
 CANopen同步   = False   # 0x55
-EtherCAT CSP  = False   # 0x56
-EtherCAT CSV  = False   # 0x57
-EtherCAT CST  = False   # 0x58
+EtherCAT CSP  = True    # 0x56 周期同步位置
+EtherCAT CSV  = True    # 0x57 周期同步速度
+EtherCAT CST  = True    # 0x58 周期同步力矩
 轮廓位置PP    = True   # 0x59
 轮廓速度PV    = True   # 0x5A
 轮廓力矩PT    = True   # 0x5B

@@ -17,6 +17,7 @@ from jmproto import smoothstart
 from jmproto import fault_diag
 from jmproto import profile_config as pc
 from jmproto import position_config as position
+from jmproto import cyclic
 from jmproto.registry import validate_motion_values
 from jmproto.cmd_def import MOTOR_INFO_SAVE_FLAG_FLASH, MAGIC_STORAGE_ERASE
 from transport.base import Transport
@@ -49,6 +50,7 @@ class JmClient(QObject):
 
     # ---- 高层信号 ----
     feedback_updated = pyqtSignal(object)              # FeedbackData(可能部分字段)
+    position_sample_received = pyqtSignal(float)       # fresh position only, not cached merges
     state_updated = pyqtSignal(int, int, int, int)     # top_fsm, run_state, ctrl_mode, enable
     ack_received = pyqtSignal(int)                     # cmd
     position_config_received = pyqtSignal(int, int, float)  # op, flags, value(rad)
@@ -73,6 +75,10 @@ class JmClient(QObject):
     fault_detail_received = pyqtSignal(int, int, object)  # 0xAB 故障详情(ftype, idx, FaultRecord)
     trace_config_received = pyqtSignal(object)      # 0xB9 TRACE 配置应答
     trace_data_received = pyqtSignal(object)         # 0xBA TRACE 主动批量数据
+    cyclic_started = pyqtSignal(int)                 # 周期同步首帧ACK后的模式CMD
+    cyclic_starting = pyqtSignal(int)
+    cyclic_stats_updated = pyqtSignal(dict)
+    cyclic_stopped = pyqtSignal(str)                 # 周期同步停止原因
     bode_sweep_ack_received = pyqtSignal(object)    # 0x76 启动/停止应答
     profile_config_received = pyqtSignal(object)     # 0x5F 配置读回/提交状态
     profile_config_status = pyqtSignal(str)
@@ -116,6 +122,24 @@ class JmClient(QObject):
         self._profile_seq = 0
         self._profile_token = secrets.randbelow(0xFFFF) + 1
         self._profile_unsupported = False
+        # 周期同步会话：pending 等待首帧 ACK，active 为已激活模式
+        self._cyclic_pending = None
+        self._cyclic_cmd = None
+        self._cyclic_last_error = ''
+        self._pvt_payloads = []
+        self._pvt_next = 0
+        self._pvt_confirmed = 0
+        self._cyclic_ack_timer = QTimer(self)
+        self._cyclic_ack_timer.setSingleShot(True)
+        self._cyclic_ack_timer.setInterval(500)
+        self._cyclic_ack_timer.timeout.connect(self._cyclic_ack_timeout)
+        self.ack_received.connect(self._cyclic_on_ack)
+        self.nack_received.connect(self._cyclic_on_nack)
+        self.connected.connect(self._cyclic_on_link)
+        self.state_updated.connect(self._cyclic_on_state)
+        self._cyclic_watch_timer = QTimer(self)
+        self._cyclic_watch_timer.setInterval(100)
+        self._cyclic_watch_timer.timeout.connect(self._cyclic_poll)
 
     @property
     def registry(self):
@@ -134,6 +158,7 @@ class JmClient(QObject):
         """切换底层传输(如 串口<->虚拟引擎), 切换对 UI 透明。"""
         if transport is self._tp:
             return
+        self.stop_cyclic_mode(send_stop=False)
         old = self._tp
         try:
             old.stop()
@@ -170,6 +195,7 @@ class JmClient(QObject):
         return self._tp.open(**cfg)
 
     def close(self):
+        self.stop_cyclic_mode(send_stop=False)
         self._profile_on_link(False)
         self._tp.close()
 
@@ -192,6 +218,9 @@ class JmClient(QObject):
             except Exception as e:
                 # 回调异常不阻塞发送, 仅记录日志
                 self.error_occurred.emit(f"确认回调异常(忽略, 继续发送): {e}")
+        if cmd in (JmCmd.IDLE, JmCmd.ESTOP, JmCmd.DISABLE, JmCmd.STOP,
+                   JmCmd.HOLD, JmCmd.BRAKE, JmCmd.SOFT_RESET):
+            self.stop_cyclic_mode(reason='控制指令已停止周期发送')
         ok = self._tp.send(cmd, payload)
         if ok:
             if cmd == JmCmd.SOFT_RESET:
@@ -359,13 +388,162 @@ class JmClient(QObject):
             return False
         return self._send(JmCmd.PROFILE_CONFIG, bytes((pc.STATUS,)))
 
+    # ---------------- 周期同步模式(CSP/CSV/CST) ----------------
+    @property
+    def cyclic_active_cmd(self):
+        return self._cyclic_cmd
+
+    @property
+    def cyclic_last_error(self):
+        return self._cyclic_last_error
+
+    def start_cyclic_mode(self, cmd: int, values: dict, period_ms: float = 1.0,
+                          node_id: int | None = None) -> bool:
+        """启动周期会话；首帧等待 ACK，成功后发 cyclic_started。"""
+        self._cyclic_last_error = ''
+        cmd = JmCmd(cmd)
+        if cmd not in (JmCmd.ETHERCAT_CSP, JmCmd.ETHERCAT_CSV, JmCmd.ETHERCAT_CST):
+            self._cyclic_last_error = '仅 CSP/CSV/CST 支持周期同步会话'
+            self.error_occurred.emit(self._cyclic_last_error)
+            return False
+        if self._cyclic_cmd is not None or self._cyclic_pending is not None:
+            self._cyclic_last_error = '周期同步会话已在运行，请先停止'
+            self.error_occurred.emit(self._cyclic_last_error)
+            return False
+        if not self.is_open():
+            self._cyclic_last_error = '连接未打开'
+            return False
+        period_ms = cyclic.validate_period(period_ms)
+        payload = self._reg.pack_command(cmd, values)
+        if not payload:
+            self._cyclic_last_error = '周期同步首帧载荷为空'
+            self.error_occurred.emit(self._cyclic_last_error)
+            return False
+        # Register before starting: a loopback/backend can ACK synchronously.
+        self._cyclic_pending = int(cmd)
+        self._cyclic_ack_timer.start()
+        self.cyclic_starting.emit(int(cmd))
+        if not self._tp.start_cyclic(cmd, payload, period_ms, node_id):
+            self._cyclic_last_error = self._tp.get_cyclic_stats().get('last_error') or '当前传输通道不支持周期同步，或周期线程启动失败'
+            self.stop_cyclic_mode(reason=self._cyclic_last_error)
+            self.error_occurred.emit(self._cyclic_last_error)
+            return False
+        self.tx_frame.emit(cmd, payload)
+        if self._cyclic_pending is None and self._cyclic_cmd is None:
+            return False
+        self._cyclic_watch_timer.start()
+        return True
+
+    def start_pvt_trajectory(self, points: list) -> bool:
+        """Preload 2..8 points, ACK each append; the final point holds at rest."""
+        if not self.is_open() or self._cyclic_cmd is not None or self._cyclic_pending is not None:
+            return False
+        if not 2 <= len(points) <= 8:
+            raise ValueError('PVT 调试轨迹需要 2~8 个点')
+        payloads = []
+        for index, point in enumerate(points):
+            flags = cyclic.PVT_START if index == 0 else (cyclic.PVT_END if index == len(points) - 1 else 0)
+            payloads.append(cyclic.pack_pvt_point({**point, 'seq': index, 'flags': flags}))
+        self._pvt_payloads = payloads
+        self._pvt_next = 1
+        self._pvt_confirmed = 0
+        self._cyclic_pending = int(JmCmd.PVT)
+        self._cyclic_ack_timer.start()
+        self.cyclic_starting.emit(int(JmCmd.PVT))
+        if not self._send(JmCmd.PVT, payloads[0]):
+            self.stop_cyclic_mode(send_stop=True, reason='PVT 首点发送失败')
+            return False
+        if self._cyclic_pending is None and self._cyclic_cmd is None:
+            return False
+        self._cyclic_watch_timer.start()
+        return True
+
+    def update_cyclic_mode(self, values: dict) -> bool:
+        """覆盖下一周期目标值，不改变会话状态。"""
+        cmd = self._cyclic_cmd or self._cyclic_pending
+        if cmd is None:
+            return False
+        payload = self._reg.pack_command(JmCmd(cmd), values)
+        return self._tp.update_cyclic(payload)
+
+    def stop_cyclic_mode(self, send_stop: bool = False, reason: str = ''):
+        """停止周期发送；可选随后发送 0x06 STOP 让电机渐停。"""
+        was_active = self._cyclic_cmd is not None or self._cyclic_pending is not None
+        self._cyclic_ack_timer.stop()
+        self._cyclic_watch_timer.stop()
+        self._cyclic_pending = None
+        self._cyclic_cmd = None
+        self._pvt_payloads = []
+        self._pvt_next = 0
+        self._tp.stop_cyclic()
+        if was_active:
+            self.cyclic_stopped.emit(reason)
+        if send_stop and self.is_open():
+            self.cmd_stop()
+
+    def cyclic_stats(self) -> dict:
+        stats = self._tp.get_cyclic_stats()
+        stats['active_cmd'] = self._cyclic_cmd
+        stats['pending_cmd'] = self._cyclic_pending
+        stats['pvt_confirmed'] = self._pvt_confirmed
+        stats['firmware'] = dict(self._last_feedback.cyclic)
+        return stats
+
+    def _cyclic_on_ack(self, cmd: int):
+        if self._cyclic_pending is not None and cmd == self._cyclic_pending:
+            if cmd == JmCmd.PVT:
+                self._pvt_confirmed += 1
+            if cmd == JmCmd.PVT and self._pvt_next < len(self._pvt_payloads):
+                payload = self._pvt_payloads[self._pvt_next]
+                self._pvt_next += 1
+                self._cyclic_ack_timer.start()
+                if not self._send(JmCmd.PVT, payload):
+                    self.stop_cyclic_mode(send_stop=True, reason='PVT 点发送失败')
+                return
+            self._cyclic_ack_timer.stop()
+            self._cyclic_cmd = self._cyclic_pending
+            self._cyclic_pending = None
+            self.cyclic_started.emit(self._cyclic_cmd)
+
+    def _cyclic_on_nack(self, cmd: int, err_code: int):
+        if cmd == self._cyclic_pending or cmd == self._cyclic_cmd:
+            self._cyclic_last_error = f'首帧/会话被拒绝: 0x{err_code:02X}'
+            self.stop_cyclic_mode(send_stop=cmd == JmCmd.PVT,
+                                  reason=self._cyclic_last_error)
+            self.error_occurred.emit(f'周期同步被拒绝，CMD=0x{cmd:02X}，错误码=0x{err_code:02X}')
+
+    def _cyclic_ack_timeout(self):
+        if self._cyclic_pending is not None:
+            cmd = self._cyclic_pending
+            self.stop_cyclic_mode(send_stop=True, reason='首帧ACK超时')
+            self.error_occurred.emit(f'周期同步首帧 ACK 超时，CMD=0x{cmd:02X}，已停止发送')
+
+    def _cyclic_on_link(self, connected):
+        if not connected:
+            self.stop_cyclic_mode(reason='连接已断开')
+
+    def _cyclic_on_state(self, top, _run, mode, enabled):
+        if self._cyclic_cmd is not None and (top != int(jp.TopFsm.RUN) or not enabled or mode != self._cyclic_cmd):
+            self.stop_cyclic_mode(send_stop=top == int(jp.TopFsm.READY), reason='设备已退出周期运行')
+
+    def _cyclic_poll(self):
+        stats = self.cyclic_stats()
+        self.cyclic_stats_updated.emit(stats)
+        cmd = self._cyclic_cmd or self._cyclic_pending
+        if cmd is not None and cmd != JmCmd.PVT and not stats.get('running'):
+            self.stop_cyclic_mode(send_stop=True, reason=stats.get('last_error') or '周期发送已停止')
+
     # ---- 系统控制(无载荷) ----
     def cmd_enable(self):       return self._send(JmCmd.ENABLE)
-    def cmd_disable(self):      return self._send(JmCmd.DISABLE)
-    def cmd_stop(self):         return self._send(JmCmd.STOP)
-    def cmd_idle(self):         return self._send(JmCmd.IDLE)
-    def cmd_hold(self):         return self._send(JmCmd.HOLD)
-    def cmd_brake(self):        return self._send(JmCmd.BRAKE)
+    def cmd_disable(self):      return self._cyclic_control(JmCmd.DISABLE)
+    def cmd_stop(self):         return self._cyclic_control(JmCmd.STOP)
+    def cmd_idle(self):         return self._cyclic_control(JmCmd.IDLE)
+    def cmd_hold(self):         return self._cyclic_control(JmCmd.HOLD)
+    def cmd_brake(self):        return self._cyclic_control(JmCmd.BRAKE)
+
+    def _cyclic_control(self, cmd):
+        self.stop_cyclic_mode(reason='用户停止')
+        return self._send(cmd)
     def cmd_estop(self):        return self._send(JmCmd.ESTOP)
     def cmd_clear_fault(self):  return self._send(JmCmd.CLEAR_FAULT)
 
@@ -650,6 +828,8 @@ class JmClient(QObject):
     def select_can_node(self, node_id: int) -> bool:
         if self._tp.name != "can" or not self.is_open():
             return False
+        if self._cyclic_cmd is not None or self._cyclic_pending is not None:
+            self.stop_cyclic_mode(send_stop=True, reason='切换目标节点')
         selected = self._tp.set_motor_id(node_id)
         if selected:
             self._clear_position_zero_cache()
@@ -671,6 +851,8 @@ class JmClient(QObject):
     # ---------------- 帧分发(主线程槽) ----------------
     def _merge_and_emit_feedback(self, fb):
         """把部分字段帧合并到 _last_feedback, 再 emit 合并后的完整 fb。"""
+        if 'pos' in getattr(fb, 'filled_fields', ()):
+            self.position_sample_received.emit(float(fb.pos))
         merged = self._last_feedback
         filled = list(getattr(merged, 'filled_fields', ()))
         for field in getattr(fb, 'filled_fields', ()):

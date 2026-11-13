@@ -9,6 +9,7 @@
 from PyQt6.QtCore import QTimer
 
 from jmproto import FrameCodec
+from jmproto.cyclic import validate_period
 from ..base import Transport
 from .twin_responder import TwinResponder
 from .digital_twin import DigitalTwinEngine
@@ -36,6 +37,13 @@ class VirtualTransport(Transport):
         self._tlm_period_ms = self._resp.tlm_period_ms
         self._live_elapsed_ms = 0
         self._trace_elapsed_ms = 0
+        # 周期同步调试：虚拟环境用 QTimer 近似周期，只验证协议和 UI，不保证硬实时
+        self._cyclic_timer = QTimer(self)
+        self._cyclic_timer.timeout.connect(self._on_cyclic_tick)
+        self._cyclic_cmd = None
+        self._cyclic_payload = b''
+        self._cyclic_stats = {'running': False, 'sent': 0, 'failed': 0,
+                              'missed': 0, 'period_ms': 0.0, 'last_error': ''}
 
     # ---------------- 生命周期 ----------------
     def start(self):
@@ -56,6 +64,7 @@ class VirtualTransport(Transport):
 
     def close(self):
         was = self._open
+        self.stop_cyclic()
         self._open = False
         self._sim_timer.stop()
         self._tlm_timer.stop()
@@ -91,6 +100,51 @@ class VirtualTransport(Transport):
         self.rx_bytes += len(rframe)
         self.rx_frames += 1
         self.frame_received.emit(int(cmd), bytes(payload))
+
+    # ---------------- 周期同步(虚拟近似) ----------------
+    def start_cyclic(self, cmd: int, payload: bytes, period_ms: float,
+                     node_id: int | None = None) -> bool:
+        try:
+            period_ms = validate_period(period_ms)
+        except (ValueError, TypeError):
+            return False
+        if not self.is_open() or not payload or self._cyclic_cmd is not None:
+            return False
+        self.stop_cyclic()
+        self._cyclic_cmd = int(cmd)
+        self._cyclic_payload = bytes(payload)
+        self._cyclic_stats = {'running': True, 'sent': 0, 'failed': 0,
+                              'missed': 0, 'period_ms': float(period_ms),
+                              'last_error': ''}
+        if not self.send(self._cyclic_cmd, self._cyclic_payload):
+            self._cyclic_stats['running'] = False
+            self._cyclic_cmd = None
+            return False
+        self._cyclic_stats['sent'] += 1
+        self._cyclic_timer.start(max(1, int(round(period_ms))))
+        return True
+
+    def update_cyclic(self, payload: bytes) -> bool:
+        if self._cyclic_cmd is None:
+            return False
+        self._cyclic_payload = bytes(payload)
+        return True
+
+    def stop_cyclic(self):
+        self._cyclic_timer.stop()
+        self._cyclic_cmd = None
+        self._cyclic_stats['running'] = False
+
+    def get_cyclic_stats(self) -> dict:
+        return dict(self._cyclic_stats)
+
+    def _on_cyclic_tick(self):
+        if self._cyclic_cmd is None or not self.is_open():
+            return
+        if self.send(self._cyclic_cmd, self._cyclic_payload):
+            self._cyclic_stats['sent'] += 1
+        else:
+            self._cyclic_stats['failed'] += 1
 
     # ---------------- 定时器 ----------------
     def _on_sim_tick(self):

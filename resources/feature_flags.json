@@ -13,6 +13,7 @@
     "motor3d_view": true,
     "fault_info": true,
     "virtual_twin": false,
-    "log_panel": true
+    "log_panel": true,
+    "cyclic_sync": true
   }
 }

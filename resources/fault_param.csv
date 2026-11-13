@@ -1,4 +1,4 @@
-﻿故障码,故障来源,故障级别,故障名称,触发条件,处理方式,异常命名,处理动作,实现期,降功率档,信号源,参数Key
+故障码,故障来源,故障级别,故障名称,触发条件,处理方式,异常命名,处理动作,实现期,降功率档,信号源,参数Key
 0x1101,安全系统,故障级,急停触发,急停命令(0x03)或急停按钮,立即停机进入安全态,ESTOP,STOP_POWER,0,0,ctrl_cmd ESTOP,-
 0x1102,安全系统,故障级,硬限位触发,硬限位开关动作,立即停机动态刹车,HARD_LIMIT,STOP_BRAKE,0,0,无(无限位开关输入),-
 0x1201,安全系统,异常级,软限位触发,位置超出软件限位范围,停止运动允许反向运动,SOFT_LIMIT,CLAMP_POS,0,0,position_rad,soft_limit_min/max_rad
@@ -80,7 +80,7 @@
 0x8105,软件与算法,故障级,参数越界,控制参数超出安全范围,拒绝写入(加载失败时停机),PARAM_RANGE,DENY,0,0,参数校验失败,-
 0x8106,软件与算法,故障级,回零错误,回零过程超时或失败,立即停机动态刹车,HOMING_ERR,STOP_BRAKE,0,0,无(HOMING未实现),-
 0x8107,软件与算法,故障级,固件校验错误,固件CRC校验失败,系统复位,FW_CRC,RESET,0,0,无(bootloader职责),-
-0x8108,软件与算法,故障级,跟随误差过大,位置跟随误差>protect_pos_error,立即停机动态刹车,FOLLOW_ERR,STOP_BRAKE,0,0,pos_ref-pos,protect_pos_error
+0x8108,软件与算法,故障级,跟随误差过大,CSP/PVT位置跟随误差超过PID133换算的输出轴rad阈值,立即停机动态刹车,FOLLOW_ERR,STOP_BRAKE,1,0,CSP/PVT ref.pos-fb.pos;编码器计数经CPR及减速比换算,position_following_error_p
 0x8109,软件与算法,故障级,未标定运行,电机未完成标定就尝试使能运行,禁止运行,NOT_CALIB,DENY,1,0,标定状态块,-
 0x810A,软件与算法,故障级,算法发散,电流反馈持续偏离目标≥3ms或Id/Iq及机械测速出现NaN/Inf,立即停机动态刹车,ALGO_DIVERGE,STOP_BRAKE,1,0,current_loop Id/Iq跟踪偏差及PLL/raw速度有限性,-
 0x8201,软件与算法,异常级,轨迹规划超限,目标位置超出软限位,截断轨迹至安全范围,TRAJ_CLAMP,CLAMP_POS,0,0,ref.pos,soft_limit_min/max_rad

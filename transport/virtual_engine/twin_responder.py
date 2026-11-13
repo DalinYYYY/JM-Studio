@@ -18,6 +18,7 @@ from jmproto import (JmCmd, JmErr, JmTlmBit, JmParamType, TopFsm, RunState,
                      codec, get_registry)
 from jmproto.cmd_def import MAGIC_SOFT_RESET, MAGIC_STORAGE_ERASE
 from jmproto import position_config as pc
+from jmproto.cyclic import CYCLIC_CMDS, pack_setpoint
 
 from .digital_twin import DigitalTwinEngine
 from .twin_fsm import MotorCmd, ControlMode, SystemState
@@ -143,31 +144,39 @@ class TwinResponder:
         self._sweep_point = 0
         self._sweep_point_sample = 0
         self._sweep_point_total = 0
+        self._cyclic_cmd = None
+        self._cyclic_rx = 0
 
     # ================= 命令入口 =================
     def on_command(self, cmd: int, payload: bytes):
         """处理一条命令, 返回需要立即回传的帧列表 [(cmd, payload)...]。"""
         cmd = int(cmd)
+        if cmd in (JmCmd.SYNC, JmCmd.BROADCAST_SYNC):
+            return []
 
         if cmd == int(JmCmd.POSITION_CONFIG):
             return [self._position_config_frame(payload)]
 
         # ---- 系统控制 (命令即时生效: apply_cmd 后立即 step 一次) ----
         if cmd == int(JmCmd.ENABLE):
+            self._cyclic_cmd = None
             self.engine.apply_cmd(MotorCmd(enable=True))
             self.engine.step()
             return [self._ack(cmd)]
         if cmd in (int(JmCmd.DISABLE), int(JmCmd.IDLE)):
+            self._cyclic_cmd = None
             self.engine.apply_cmd(MotorCmd(disable=True))
             self.engine.step()
             return [self._ack(cmd)]
         if cmd in (int(JmCmd.STOP), int(JmCmd.BRAKE), int(JmCmd.HOLD)):
             if cmd == int(JmCmd.HOLD) and not self._position_valid:
                 return [self._nack(cmd, int(JmErr.STATE_DENY))]
+            self._cyclic_cmd = None
             self.engine.apply_cmd(MotorCmd(stop=True))
             self.engine.step()
             return [self._ack(cmd)]
         if cmd == int(JmCmd.ESTOP):
+            self._cyclic_cmd = None
             self.engine.apply_cmd(MotorCmd(estop=True))
             self.engine.step()
             return [self._ack(cmd)]
@@ -182,6 +191,7 @@ class TwinResponder:
             if len(payload) >= 4 and int.from_bytes(payload[:4], 'little') != MAGIC_SOFT_RESET:
                 return [self._nack(cmd, int(JmErr.UNAUTHORIZED))]
             self.engine.apply_cmd(MotorCmd(disable=True))
+            self._cyclic_cmd = None
             self.engine.step()
             self.tlm_enabled = False
             self._reanchor_position()
@@ -189,7 +199,7 @@ class TwinResponder:
 
         # ---- 运动控制 ----
         spec = self.reg.get_command(cmd)
-        if cmd in (int(JmCmd.PP), int(JmCmd.PV), int(JmCmd.PT), int(JmCmd.JOG)):
+        if cmd in (int(JmCmd.PP), int(JmCmd.PV), int(JmCmd.PT), int(JmCmd.JOG), int(JmCmd.PVT)):
             # 这些模式需要轮廓/过渡状态，孪生引擎尚未实现，不能虚假 ACK。
             return [self._nack(cmd, int(JmErr.NOT_SUPPORTED))]
         is_motion = (spec is not None and
@@ -198,12 +208,28 @@ class TwinResponder:
                      cmd <= int(JmCmd.SINGLE_STEP) and
                      cmd != int(JmCmd.TEST_SWEEP_FREQ))
         if is_motion:
+            if self._cyclic_cmd is not None and self._cyclic_cmd != cmd:
+                return [self._nack(cmd, int(JmErr.BUSY))]
             top = self._top_fsm()
             # 允许 READY/RUN/SAFETY 接收运动命令:
             #   SAFETY 状态下 FSM._handle_safety 会判断方向, 仅允许反向退出
             if top not in (int(TopFsm.READY), int(TopFsm.RUN), int(TopFsm.SAFETY)):
                 return [self._nack(cmd, int(JmErr.STATE_DENY))]
             values = self._unpack_fields(spec, payload)
+            if cmd in CYCLIC_CMDS:
+                key, extra = {JmCmd.ETHERCAT_CSP: ('pos', 'vel_ff'),
+                              JmCmd.ETHERCAT_CSV: ('vel', 'acc'),
+                              JmCmd.ETHERCAT_CST: ('torque', 'slope')}[cmd]
+                try:
+                    if len(payload) not in (4, 8):
+                        raise ValueError('length')
+                    vals = struct.unpack('<f' if len(payload) == 4 else '<ff', payload)
+                    values = dict(zip((key, extra), vals))
+                    pack_setpoint(cmd, values)
+                except (ValueError, struct.error):
+                    return [] if self._cyclic_cmd == cmd else [self._nack(cmd, int(JmErr.OUT_OF_RANGE))]
+                if self._cyclic_cmd is None and cmd == JmCmd.ETHERCAT_CSP and abs(values['pos'] - self._tlm().get('pos', 0)) > 0.1:
+                    return [self._nack(cmd, int(JmErr.OUT_OF_RANGE))]
             mc = self._build_motion_cmd(cmd, values)
             if mc is None:
                 return [self._ack(cmd)]   # 不支持的运动模式, 仍 ACK
@@ -212,6 +238,11 @@ class TwinResponder:
             self._joint_to_motor_command(mc)
             self.engine.apply_cmd(mc)
             self.engine.step()   # 让状态机即时响应 start 指令
+            if cmd in CYCLIC_CMDS:
+                already_active = self._cyclic_cmd == cmd
+                self._cyclic_cmd = cmd
+                self._cyclic_rx += 1
+                return [] if already_active else [self._ack(cmd)]
             return [self._ack(cmd)]
 
         # ---- 反馈查询 ----
@@ -595,6 +626,17 @@ class TwinResponder:
             vv = pick(v, 'vel', 'vel_ref', 'vel_ff')
             if vv is not None:
                 mc.set_vel_ff = vv
+        elif cmd == int(JmCmd.ETHERCAT_CSP):
+            # 虚拟引擎将 CSP 周期目标映射为位置环目标，便于无硬件联调
+            mc.set_mode = ControlMode.POSITION
+            mc.set_pos = pick(v, 'pos', 'pos_ref')
+            mc.set_vel_ff = v.get('vel_ff', 0.0)
+        elif cmd == int(JmCmd.ETHERCAT_CSV):
+            mc.set_mode = ControlMode.VELOCITY
+            mc.set_vel = pick(v, 'vel', 'vel_ref')
+        elif cmd == int(JmCmd.ETHERCAT_CST):
+            mc.set_mode = ControlMode.TORQUE
+            mc.set_torque = pick(v, 'torque', 'torque_ref')
         elif cmd == int(JmCmd.POSITION_VELOCITY):
             mc.set_mode = ControlMode.POSITION
             mc.set_pos = pick(v, 'pos', 'pos_ref')
@@ -731,10 +773,16 @@ class TwinResponder:
         return _SYS_TO_TOP.get(self.engine.fsm.sys_state, int(TopFsm.IDLE))
 
     def _run_state(self) -> int:
+        if self._cyclic_cmd is not None and self._top_fsm() == int(TopFsm.RUN):
+            return {JmCmd.ETHERCAT_CSP: int(RunState.CYCLIC_POSITION),
+                    JmCmd.ETHERCAT_CSV: int(RunState.CYCLIC_VELOCITY),
+                    JmCmd.ETHERCAT_CST: int(RunState.CYCLIC_TORQUE)}[self._cyclic_cmd]
         return _CTRL_TO_RUN.get(self.engine.fsm.control_mode, int(RunState.IDLE))
 
     def _ctrl_mode_jmcmd(self) -> int:
         """当前控制模式对应的 JmCmd 命令码(状态帧第3字节, 供面板运行模式图点亮)。"""
+        if self._cyclic_cmd is not None and self._top_fsm() == int(TopFsm.RUN):
+            return int(self._cyclic_cmd)
         return _CTRL_TO_JMCMD.get(self.engine.fsm.control_mode, 0)
 
     def _feedback_frame(self):
@@ -814,7 +862,7 @@ class TwinResponder:
                           self._ctrl_mode_jmcmd() & 0xFF,
                           1 if self._top_fsm() in (int(TopFsm.READY), int(TopFsm.RUN)) else 0])
             trailing_groups = (
-                JmTlmBit.DEBUG | JmTlmBit.CURRENT_TARGET | JmTlmBit.MOTION_TARGET)
+                JmTlmBit.DEBUG | JmTlmBit.CURRENT_TARGET | JmTlmBit.MOTION_TARGET | JmTlmBit.CYCLIC)
             if not (mask & trailing_groups):
                 out += bytes([int(t.get('run_state', 0)) & 0xFF])
         if mask & JmTlmBit.CURRENT_TARGET:
@@ -829,6 +877,11 @@ class TwinResponder:
                 t.get('vel_ref', getattr(self.engine.fsm, 'target_vel', 0.0)),
                 t.get('pos_ref', getattr(self.engine.fsm, 'target_pos', 0.0)),
             )
+        if mask & JmTlmBit.CYCLIC:
+            # Protocol/UI approximation; the production C harness tests watchdogs/PVT.
+            out += struct.pack('<BB6H', 2 if self._cyclic_cmd is not None else 0,
+                               int(self._cyclic_cmd or 0), self._cyclic_rx & 65535,
+                               0, 0, 0, 0, 0)
         return (int(JmCmd.TELEMETRY), bytes(out))
 
     # ================= 内部: 参数读写 =================

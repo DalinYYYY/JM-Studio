@@ -23,7 +23,7 @@ class FeedbackData:
         'fault_mask', 'warn_mask',
         'top_fsm', 'run_state', 'ctrl_mode', 'enable',
         'motion_state',
-        'debug',
+        'debug', 'cyclic',
         'filled_fields',
     ]
 
@@ -56,6 +56,7 @@ class FeedbackData:
         self.enable = 0         # 是否使能
         self.motion_state = 0   # 运动子状态 (0=STANDSTILL,1=MOVING,2=DECEL,3=HOLDING,4=BRAKING)
         self.debug = ()         # 调试通道 jm_dbg[] (f32 元组)
+        self.cyclic = {}
         self.filled_fields = ()
 
     @staticmethod
@@ -212,7 +213,7 @@ def parse_telemetry(payload: bytes):
             # 可选第5字节: 运动子状态 (twin 扩展, 真机固件不发则保持默认0=STANDSTILL)
             # 仅当 DEBUG 组不在 mask 中时才尝试读取, 否则会误消费 DEBUG 组首字节
             trailing_groups = (
-                JmTlmBit.DEBUG | JmTlmBit.CURRENT_TARGET | JmTlmBit.MOTION_TARGET)
+                JmTlmBit.DEBUG | JmTlmBit.CURRENT_TARGET | JmTlmBit.MOTION_TARGET | JmTlmBit.CYCLIC)
             if offset < len(payload) and not (mask & trailing_groups):
                 fb.motion_state = payload[offset]; offset += 1
                 filled += ['motion_state']
@@ -230,6 +231,16 @@ def parse_telemetry(payload: bytes):
             fb.vel_ref = vel_ref
             fb.pos_ref = pos_ref
             filled += ['vel_ref', 'pos_ref']
+    if mask & JmTlmBit.CYCLIC:
+        if offset + 14 > len(payload):
+            fb.filled_fields = tuple(filled)
+            return fb, tuple(filled)  # never decode a partial fixed group as DEBUG
+        fields = ('state', 'mode', 'rx', 'drop', 'timeout', 'underrun', 'age_ms', 'sync')
+        values = [payload[offset], payload[offset + 1]]
+        values += [codec.rd_u16(payload, offset + index) for index in range(2, 14, 2)]
+        fb.cyclic = dict(zip(fields, values))
+        offset += 14
+        filled.append('cyclic')
     if mask & JmTlmBit.DEBUG:
         # 调试通道 jm_dbg[]: 取帧内剩余字节, 每 4 字节一个 f32(通道数由固件 JM_DBG_CH 决定)
         dbg = []

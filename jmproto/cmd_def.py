@@ -446,6 +446,7 @@ class JmTlmBit:
     DEBUG = (1 << 9)  # 变长组，帧内始终放在固定长度组之后
     CURRENT_TARGET = (1 << 10)
     MOTION_TARGET = (1 << 11)
+    CYCLIC = (1 << 12)
 
     # (mask位, 中文标签) 列表, 供 UI 生成勾选框
     ITEMS = [
@@ -461,6 +462,7 @@ class JmTlmBit:
         (DEBUG, "调试通道"),
         (CURRENT_TARGET, "电流目标(ID/IQ)"),
         (MOTION_TARGET, "速度/位置目标"),
+        (CYCLIC, "周期模式统计"),
     ]
 
 
@@ -562,10 +564,16 @@ class RunState(IntEnum):
     HIGH_SPEED_DAQ = 54
     SINGLE_STEP = 55
     PROFILE_POSITION = 56
+    CYCLIC_POSITION = 57
+    CYCLIC_VELOCITY = 58
+    CYCLIC_TORQUE = 59
 
 
 # 运行子状态中文名(供 UI 显示)
 RUN_STATE_CN = {
+    RunState.CYCLIC_POSITION: "周期位置 CSP",
+    RunState.CYCLIC_VELOCITY: "周期速度 CSV",
+    RunState.CYCLIC_TORQUE: "周期力矩 CST",
     RunState.IDLE: "空闲",
     RunState.HOLD: "位置保持",
     RunState.OPEN_LOOP: "开环",

@@ -12,12 +12,16 @@
 from PyQt6.QtWidgets import (
     QGroupBox, QVBoxLayout, QFormLayout, QHBoxLayout, QWidget,
     QComboBox, QLabel, QPushButton, QDoubleSpinBox, QSpinBox, QMessageBox,
+    QCheckBox, QTableWidget, QTableWidgetItem, QHeaderView,
 )
 from PyQt6.QtCore import QTimer, pyqtSignal
+import math
+import time
 
 from jmproto import codec
 from jmproto.cmd_def import JmCmd
 from jmproto.registry import Field, validate_motion_values
+from ui import feature_flags
 from ui.panels.motion_mode_config import load_motion_mode_cmds
 
 
@@ -25,9 +29,14 @@ class MotionPanel(QGroupBox):
     """数据驱动的运动指令面板。发出 send_command(cmd:int, values:dict)。"""
 
     send_command = pyqtSignal(int, dict)
+    start_cyclic = pyqtSignal(int, dict, float)
+    update_cyclic = pyqtSignal(dict)
+    stop_cyclic = pyqtSignal()
+    start_pvt = pyqtSignal(list)
 
     # 纳入运动面板的命令类别
     CATEGORIES = ("运动控制", "高级力控", "轨迹同步", "对拖台负载", "特殊应用")
+    _CYCLIC_CMDS = (JmCmd.ETHERCAT_CSP, JmCmd.ETHERCAT_CSV, JmCmd.ETHERCAT_CST)
 
     _DEFAULTS = {
         JmCmd.PP: {'flags': 0, 'vel': 1.0, 'acc': 10.0, 'dec': 10.0, 'jerk': 100.0},
@@ -57,6 +66,11 @@ class MotionPanel(QGroupBox):
         self._jog_timer.setInterval(100)
         self._jog_timer.timeout.connect(self._send_jog_keepalive)
         self._mode_subset = mode_subset   # 应用形态模式子集(如 tester profile), None=用全局白名单
+        self._cyclic_running = False
+        self._cyclic_pending = False
+        self._cyclic_cmd = None
+        self._current_pos = None
+        self._current_pos_time = 0.0
         self._build()
 
     def _build(self):
@@ -68,7 +82,10 @@ class MotionPanel(QGroupBox):
         self._combo_mode = QComboBox()
         self._specs = self._filter_specs(self._reg.commands_by_category(*self.CATEGORIES))
         for spec in self._specs:
-            self._combo_mode.addItem(f"{spec.name}  (0x{spec.cmd:02X})", spec.cmd)
+            name = {JmCmd.ETHERCAT_CSP: '周期位置 CSP',
+                    JmCmd.ETHERCAT_CSV: '周期速度 CSV',
+                    JmCmd.ETHERCAT_CST: '周期转矩 CST'}.get(spec.cmd, spec.name)
+            self._combo_mode.addItem(f"{name}  (0x{spec.cmd:02X})", spec.cmd)
         self._combo_mode.currentIndexChanged.connect(self._rebuild_fields)
         top.addWidget(self._combo_mode, 1)
         layout.addLayout(top)
@@ -81,18 +98,79 @@ class MotionPanel(QGroupBox):
         self._form.setContentsMargins(0, 6, 0, 6)
         layout.addWidget(self._form_host)
 
+        # 周期同步专用参数：仅在 CSP/CSV/CST 模式下显示
+        self._cyclic_host = QWidget()
+        self._cyclic_host.setStyleSheet("background: transparent;")
+        cyclic_form = QFormLayout(self._cyclic_host)
+        cyclic_form.setContentsMargins(0, 0, 0, 4)
+        self._period = QDoubleSpinBox()
+        self._period.setRange(0.5, 10.0)
+        self._period.setDecimals(1)
+        self._period.setSingleStep(0.5)
+        self._period.setValue(1.0)
+        self._period.setSuffix(" ms")
+        self._period.setToolTip("支持串口和 CAN 周期发送。串口建议 2 Mbps、先用 2~5 ms；带宽不足会拒绝启动。固件 20 ms 断流会停车。Windows 发送不能保证硬实时。")
+        cyclic_form.addRow(QLabel("发送周期:"), self._period)
+        self._from_current = QCheckBox("首点取反馈位置")
+        self._from_current.setChecked(True)
+        cyclic_form.addRow(self._from_current)
+        layout.addWidget(self._cyclic_host)
+        self._cyclic_host.setVisible(False)
+
+        self._pvt_host = QWidget()
+        pvt_layout = QVBoxLayout(self._pvt_host)
+        pvt_layout.setContentsMargins(0, 0, 0, 0)
+        self._pvt_table = QTableWidget(2, 3)
+        self._pvt_table.setHorizontalHeaderLabels(["段时长 ms", "位置 rad", "速度 rad/s"])
+        self._pvt_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self._pvt_table.setMaximumHeight(175)
+        self._pvt_table.setToolTip("2~8 点；首点时间为 0，末点速度为 0。首点使用最近反馈位置；后续位置为绝对输出轴坐标。")
+        for row, values in enumerate(((0, 0, 0), (1000, 0.1, 0))):
+            for col, value in enumerate(values):
+                self._pvt_table.setItem(row, col, QTableWidgetItem(str(value)))
+        self._resize_pvt_table()
+        pvt_layout.addWidget(self._pvt_table)
+        row_buttons = QHBoxLayout()
+        add = QPushButton("添加点")
+        remove = QPushButton("删除点")
+        add.clicked.connect(self._add_pvt_row)
+        remove.clicked.connect(self._remove_pvt_row)
+        row_buttons.addWidget(add)
+        row_buttons.addWidget(remove)
+        pvt_layout.addLayout(row_buttons)
+        layout.addWidget(self._pvt_host)
+        self._pvt_host.hide()
+
         # 提示标签(无载荷命令)
         self._hint = QLabel("")
         self._hint.setStyleSheet("color: #888;")
         self._hint.setWordWrap(True)
         layout.addWidget(self._hint)
 
-        # 发送按钮
+        # 发送 / 周期停止按钮
+        button_row = QHBoxLayout()
         self._btn_send = QPushButton("发送运动指令")
         self._btn_send.setStyleSheet(
             "background-color: #673AB7; color: white; font-weight: bold; padding: 8px;")
         self._btn_send.clicked.connect(self._on_send)
-        layout.addWidget(self._btn_send)
+        button_row.addWidget(self._btn_send, 1)
+        self._btn_stop_cyclic = QPushButton("停止并渐停")
+        self._btn_stop_cyclic.setStyleSheet(
+            "background-color: #C62828; color: white; font-weight: bold; padding: 8px;")
+        self._btn_stop_cyclic.clicked.connect(self.stop_cyclic)
+        self._btn_stop_cyclic.setVisible(False)
+        button_row.addWidget(self._btn_stop_cyclic)
+        layout.addLayout(button_row)
+
+        self._cyclic_status = QLabel("")
+        self._cyclic_status.setWordWrap(True)
+        self._cyclic_status.setStyleSheet("color: #888;")
+        self._cyclic_status.setVisible(False)
+        layout.addWidget(self._cyclic_status)
+        self._cyclic_stats = QLabel("")
+        self._cyclic_stats.setStyleSheet("color: #888;")
+        self._cyclic_stats.setVisible(False)
+        layout.addWidget(self._cyclic_stats)
 
         if self._specs:
             self._rebuild_fields()
@@ -109,6 +187,8 @@ class MotionPanel(QGroupBox):
         回退全部, 防止把下拉框配置为空。加载层已对重复条目去重。
         """
         allowed = load_motion_mode_cmds(self._reg, subset=self._mode_subset)
+        if not feature_flags.is_enabled("cyclic_sync"):
+            specs = [s for s in specs if s.cmd not in self._CYCLIC_CMDS]
         if allowed is None:
             return specs
         by_cmd = {s.cmd: s for s in specs}
@@ -161,7 +241,7 @@ class MotionPanel(QGroupBox):
     def _collect_values(self):
         return {name: self._widget_value(w) for name, w in self._field_widgets.items()}
 
-    def _emit_validated(self, cmd, values):
+    def _validate_values(self, cmd, values):
         try:
             if cmd == JmCmd.PP:
                 validate_motion_values(cmd, values)
@@ -169,6 +249,11 @@ class MotionPanel(QGroupBox):
                 self._reg.pack_command(cmd, values)
         except (ValueError, OverflowError) as exc:
             QMessageBox.warning(self, "运动参数无效", str(exc))
+            return False
+        return True
+
+    def _emit_validated(self, cmd, values):
+        if not self._validate_values(cmd, values):
             return False
         self.send_command.emit(int(cmd), values)
         return True
@@ -196,6 +281,91 @@ class MotionPanel(QGroupBox):
         if not connected:
             self._jog_pressed = 0
             self._jog_timer.stop()
+            self._current_pos = None
+            self._current_pos_time = 0.0
+            if self._cyclic_running or self._cyclic_pending:
+                self.set_cyclic_running(False, "连接已断开")
+
+    def set_current_pos(self, pos):
+        if pos is not None and math.isfinite(float(pos)):
+            self._current_pos = float(pos)
+            self._current_pos_time = time.monotonic()
+
+    def set_cyclic_pending(self, _cmd=None):
+        self._cyclic_pending = True
+        self._cyclic_status.setText("等待设备确认")
+        self._set_cyclic_controls(True)
+
+    def _set_cyclic_controls(self, busy):
+        self._combo_mode.setEnabled(not busy)
+        self._period.setEnabled(not busy)
+        self._from_current.setEnabled(not busy)
+        self._pvt_host.setEnabled(not busy)
+        self._btn_send.setEnabled(not self._cyclic_pending and (not busy or self._is_cyclic_mode()))
+        self._btn_stop_cyclic.setEnabled(busy)
+
+    def set_cyclic_running(self, running: bool, reason: str = ""):
+        self._cyclic_running = bool(running)
+        self._cyclic_pending = False
+        if running:
+            spec = self._current_spec()
+            self._cyclic_cmd = int(spec.cmd) if spec is not None else None
+            self._cyclic_status.setText("轨迹已下发" if self._cyclic_cmd == JmCmd.PVT else "运行中")
+            self._cyclic_status.setStyleSheet("color: #2E7D32;")
+        else:
+            self._cyclic_cmd = None
+            self._cyclic_status.setText(reason or "已停止。")
+            self._cyclic_status.setStyleSheet("color: #888;")
+        self._set_cyclic_controls(running)
+        self._btn_stop_cyclic.setVisible(self._is_cyclic_mode() or self._is_pvt_mode())
+        self._btn_send.setText("更新目标值" if running else
+                               ("启动周期会话" if self._is_cyclic_mode() else "发送运动指令"))
+        if self._is_pvt_mode():
+            self._btn_send.setText("轨迹已下发" if running else "下发 PVT 轨迹")
+
+    def set_cyclic_stats(self, stats: dict):
+        text = f"发送 {stats.get('sent', 0)}；失败 {stats.get('failed', 0)}；延迟周期 {stats.get('missed', 0)}"
+        if stats.get('active_cmd') == JmCmd.PVT or stats.get('pending_cmd') == JmCmd.PVT:
+            text = f"PVT 已确认 {stats.get('pvt_confirmed', 0)} 点"
+        if stats.get('firmware'):
+            device = stats['firmware']
+            text += (f"\n最近设备统计：接收 {device.get('rx', 0)}；丢弃 {device.get('drop', 0)}；"
+                     f"超时 {device.get('timeout', 0)}；欠载 {device.get('underrun', 0)}")
+        self._cyclic_status.setToolTip(text)
+
+    def _is_cyclic_mode(self):
+        spec = self._current_spec()
+        return spec is not None and spec.cmd in self._CYCLIC_CMDS
+
+    def _is_pvt_mode(self):
+        spec = self._current_spec()
+        return spec is not None and spec.cmd == JmCmd.PVT
+
+    def _add_pvt_row(self):
+        table = self._pvt_table
+        if table.rowCount() >= 8:
+            return
+        row = table.rowCount()
+        table.insertRow(row)
+        for col, value in enumerate((1000, 0, 0)):
+            table.setItem(row, col, QTableWidgetItem(str(value)))
+        self._resize_pvt_table()
+
+    def _remove_pvt_row(self):
+        if self._pvt_table.rowCount() > 2:
+            self._pvt_table.removeRow(max(1, self._pvt_table.currentRow()))
+            self._resize_pvt_table()
+
+    def _resize_pvt_table(self):
+        table = self._pvt_table
+        height = table.horizontalHeader().sizeHint().height() + 4
+        height += sum(table.rowHeight(row) for row in range(table.rowCount()))
+        table.setFixedHeight(min(175, height))
+
+    def _fresh_position(self):
+        if self._current_pos is None or time.monotonic() - self._current_pos_time > 0.25:
+            raise ValueError("请先读取当前反馈位置")
+        return self._current_pos
 
     def _emit_jog_stop(self):
         self._jog_pressed = 0
@@ -216,6 +386,8 @@ class MotionPanel(QGroupBox):
             return
         editable = spec.editable_fields
         for f in editable:
+            if spec.cmd == JmCmd.PVT:
+                continue
             if spec.cmd == JmCmd.JOG and f.name == 'dir':
                 continue  # 方向由按住/松开按钮生成，避免锁存点动命令。
             if spec.cmd == JmCmd.PP and f.name in ('profile_rev', 'seq'):
@@ -272,6 +444,33 @@ class MotionPanel(QGroupBox):
             notes.append("MIT 的目标速度不是限速。转矩=Kp×(目标位置−当前位置)+Kd×(目标速度−实际速度)+前馈。"
                          "先设目标位置为当前反馈，再小步改变；Kd=0 时目标速度不起作用。"
                          "更新固件后，电流输出受电机配置 162（MIT 最大电流）和电机峰值电流共同限制。")
+        is_cyclic = spec.cmd in self._CYCLIC_CMDS
+        is_pvt = spec.cmd == JmCmd.PVT
+        self._form_host.setVisible(not is_pvt)
+        self._pvt_host.setVisible(is_pvt)
+        self._cyclic_status.setVisible(is_cyclic or is_pvt)
+        self._cyclic_host.setVisible(is_cyclic)
+        self._btn_stop_cyclic.setVisible(is_cyclic or is_pvt)
+        self._btn_stop_cyclic.setEnabled((is_cyclic or is_pvt) and (self._cyclic_running or self._cyclic_pending))
+        if is_cyclic:
+            notes = []  # 周期模式不显示说明性注释
+            self._btn_send.setText("更新目标值" if self._cyclic_running else "启动周期会话")
+            self._period.setEnabled(not self._cyclic_running)
+            self._from_current.setEnabled(not self._cyclic_running)
+            self._combo_mode.setEnabled(not self._cyclic_running)
+            if self._cyclic_running and self._cyclic_cmd == spec.cmd:
+                self._cyclic_status.setText("运行中")
+                self._cyclic_status.setStyleSheet("color: #2E7D32;")
+            else:
+                self._cyclic_status.setText("未启动")
+                self._cyclic_status.setStyleSheet("color: #888;")
+        else:
+            self._combo_mode.setEnabled(True)
+            self._btn_send.setText("下发 PVT 轨迹" if is_pvt else "发送运动指令")
+            if is_pvt:
+                notes = []
+                self._cyclic_status.setText("未启动")
+        self._hint.setVisible(bool(notes))
         self._hint.setText("  ".join(notes))
         self._form_host.adjustSize()
         self.adjustSize()
@@ -281,7 +480,39 @@ class MotionPanel(QGroupBox):
         spec = self._current_spec()
         if spec is None or spec.cmd == JmCmd.JOG:
             return
-        self._emit_validated(spec.cmd, self._collect_values())
+        if self._cyclic_pending:
+            return
+        if spec.cmd == JmCmd.PVT:
+            try:
+                points = []
+                for row in range(self._pvt_table.rowCount()):
+                    values = [float(self._pvt_table.item(row, col).text()) for col in range(3)]
+                    points.append(dict(zip(('dt_ms', 'pos', 'vel'), values)))
+                points[0]['pos'] = self._fresh_position()
+                self._pvt_table.item(0, 1).setText(f"{points[0]['pos']:.6f}")
+                self.start_pvt.emit(points)
+            except (ValueError, AttributeError) as exc:
+                self._cyclic_status.setText(str(exc))
+            return
+        values = self._collect_values()
+        if spec.cmd in self._CYCLIC_CMDS:
+            if not self._validate_values(spec.cmd, values):
+                return
+            if self._cyclic_running:
+                self.update_cyclic.emit(values)
+            else:
+                if (spec.cmd == JmCmd.ETHERCAT_CSP and
+                        self._from_current.isChecked()):
+                    values = dict(values)
+                    try:
+                        values['pos'] = self._fresh_position()
+                    except ValueError as exc:
+                        self._cyclic_status.setText(str(exc))
+                        return
+                    self._field_widgets['pos'].setValue(values['pos'])
+                self.start_cyclic.emit(int(spec.cmd), values, float(self._period.value()))
+            return
+        self._emit_validated(spec.cmd, values)
 
     # ==================== 配置持久化 ====================
     def get_opts(self) -> dict:
@@ -296,6 +527,8 @@ class MotionPanel(QGroupBox):
                 opts["fields"][name] = float(value)
             except Exception:
                 pass
+        opts["cyclic_period_ms"] = float(self._period.value())
+        opts["cyclic_from_current"] = bool(self._from_current.isChecked())
         return opts
 
     def set_opts(self, opts: dict):

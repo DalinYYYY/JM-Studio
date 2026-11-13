@@ -235,6 +235,7 @@ class MainWindow(QMainWindow):
         self._control_panel = ControlPanel()
         self._control_panel.bind_client(self._client, require_can_selection=True)
         self._motion_panel = MotionPanel(self._registry)
+        # 周期模式状态只体现在按钮/下拉框，不显示统计文字
         self._telemetry_panel = TelemetryPanel()
         self._feedback_panel = FeedbackPanel()
         self._param_panel = ParamPanel(
@@ -1124,6 +1125,12 @@ class MainWindow(QMainWindow):
         self._fault_info_panel.active_faults_changed.connect(self._on_sb_active_faults)
         c.trace_config_received.connect(self._on_trace_config_received)
         c.trace_data_received.connect(self._on_trace_data)
+        c.cyclic_started.connect(lambda _cmd: self._motion_panel.set_cyclic_running(True))
+        c.position_sample_received.connect(self._motion_panel.set_current_pos)
+        c.can_node_selected.connect(lambda _node: self._motion_panel.set_link_active(False))
+        c.cyclic_starting.connect(self._motion_panel.set_cyclic_pending)
+        c.cyclic_stats_updated.connect(self._motion_panel.set_cyclic_stats)
+        c.cyclic_stopped.connect(lambda reason: self._motion_panel.set_cyclic_running(False, reason))
 
         # 状态机面板: 周期请求 -> 拉取 READ_STATE
         self._state_panel.poll_state.connect(self._on_poll_state)
@@ -1140,6 +1147,10 @@ class MainWindow(QMainWindow):
         self._plot_panel.debug_window_toggled.connect(self._on_debug_window_toggled)
         self._control_panel.command.connect(self._on_control_command)
         self._motion_panel.send_command.connect(self._on_motion_command)
+        self._motion_panel.start_cyclic.connect(self._on_cyclic_start)
+        self._motion_panel.start_pvt.connect(self._on_pvt_start)
+        self._motion_panel.update_cyclic.connect(self._on_cyclic_update)
+        self._motion_panel.stop_cyclic.connect(self._on_cyclic_stop)
         # 标定面板: 复用运动指令发送通道 (cmd=0x90~0x98, values={"submode":N} 或 {})
         self._calib_panel.send_command.connect(self._on_motion_command)
         # 标定结果面板: 注入标定 Tab 内嵌, 复用 motor_config 通道(0xE6/0xE7/0xEA)
@@ -2034,6 +2045,42 @@ class MainWindow(QMainWindow):
                 self._track_pid_command_targets(cmd, values)
         except Exception as e:
             QMessageBox.critical(self, "错误", f"发送异常: {e}")
+
+    def _on_cyclic_start(self, cmd: int, values: dict, period_ms: float):
+        if not self._ensure_open():
+            return
+        try:
+            if not self._client.start_cyclic_mode(cmd, values, period_ms):
+                if self._client.cyclic_active_cmd is None:
+                    self._motion_panel.set_cyclic_running(False,
+                        self._client.cyclic_last_error or '周期会话未启动')
+        except Exception as e:
+            self._motion_panel.set_cyclic_running(False, f'启动异常: {e}')
+
+    def _on_cyclic_update(self, values: dict):
+        if not self._client.is_open():
+            return
+        try:
+            if not self._client.update_cyclic_mode(values):
+                self._client.stop_cyclic_mode(send_stop=True, reason='目标更新失败')
+                self._motion_panel.set_cyclic_running(False, '目标更新失败，周期会话已停止')
+        except Exception as e:
+            self._client.stop_cyclic_mode(send_stop=True, reason='目标更新异常')
+            self._motion_panel.set_cyclic_running(False, f'目标更新异常: {e}')
+
+    def _on_pvt_start(self, points: list):
+        if not self._ensure_open():
+            return
+        try:
+            if not self._client.start_pvt_trajectory(points):
+                self._motion_panel.set_cyclic_running(False, 'PVT 启动失败')
+        except (ValueError, TypeError) as exc:
+            self._motion_panel.set_cyclic_running(False, str(exc))
+
+    def _on_cyclic_stop(self):
+        self._client.stop_cyclic_mode(send_stop=True, reason='用户停止')
+
+    # 周期统计不显示
 
     def _track_pid_command_targets(self, cmd: int, values: dict):
         """记录最近一次运动指令中的 PID 相关目标值, 供 PID 页观测显示。"""

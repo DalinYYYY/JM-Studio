@@ -27,6 +27,7 @@ _DEFAULTS = {
     "virtual_twin": True,
     "log_panel": True,
     "can_transport": True,
+    "cyclic_sync": True,
 }
 
 _cache = None

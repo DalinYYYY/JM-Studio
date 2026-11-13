@@ -62,3 +62,21 @@ class Transport(QObject):
     def send(self, cmd: int, payload: bytes = b'') -> bool:
         """发送一条逻辑命令(传输层负责组帧)。返回是否成功写入。"""
         raise NotImplementedError
+
+    # ---------------- 可选周期同步接口(默认不支持) ----------------
+    def start_cyclic(self, cmd: int, payload: bytes, period_ms: float,
+                     node_id: int | None = None) -> bool:
+        """启动周期发送；首帧与后续周期帧在同一发送线程顺序执行。"""
+        return False
+
+    def update_cyclic(self, payload: bytes) -> bool:
+        """覆盖下一周期载荷，只保留最新值。"""
+        return False
+
+    def stop_cyclic(self):
+        """停止周期发送。"""
+        return None
+
+    def get_cyclic_stats(self) -> dict:
+        """返回周期发送统计；不支持时返回空字典。"""
+        return {}

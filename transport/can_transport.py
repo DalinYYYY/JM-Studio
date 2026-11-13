@@ -32,6 +32,7 @@ import can  # python-can
 
 from jmproto.cmd_def import JmCmd
 from jmproto.crc16 import crc16_calc
+from jmproto.cyclic import CYCLIC_CMDS, validate_period, pack_setpoint
 from .base import Transport
 
 
@@ -141,6 +142,19 @@ class CanTransport(Transport):
         # 由 _bus_load_lock 保护(rx/tx/ui 三线程访问)
         self._bus_load_bits: int = 0
         self._bus_load_lock = threading.Lock()
+        # 周期同步发送：独立线程，首帧与周期帧顺序执行，载荷只保留最新值
+        self._cyclic_lock = threading.Lock()
+        self._cyclic_stop = threading.Event()
+        self._cyclic_thread: Optional[threading.Thread] = None
+        self._cyclic_cmd = 0
+        self._cyclic_payload = b''
+        self._cyclic_period_s = 0.001
+        self._cyclic_node_id: Optional[int] = None
+        self._cyclic_targets = {}
+        self._cyclic_stats = {
+            'running': False, 'sent': 0, 'failed': 0, 'missed': 0,
+            'period_ms': 0.0, 'last_error': '',
+        }
 
     # ---------------- 通道枚举 ----------------
     @staticmethod
@@ -285,6 +299,7 @@ class CanTransport(Transport):
 
     def close(self):
         was_running = self._running
+        self.stop_cyclic()
         # 停止发送线程(先停发送, 再关总线, 避免发送线程访问已关闭的 bus)
         self._stop_tx_thread()
         with self._io_lock:
@@ -500,6 +515,166 @@ class CanTransport(Transport):
                 # P0-4: 发送失败告警
                 self.error_occurred.emit(f"CAN 发送失败: {e}")
                 return False
+
+    # ---------------- 周期同步发送 ----------------
+    def start_cyclic(self, cmd: int, payload: bytes, period_ms: float,
+                     node_id: int | None = None) -> bool:
+        """Pin the node for this session; every cycle ends with broadcast SYNC."""
+        target = self._motor_id if node_id is None else node_id
+        return self.start_cyclic_group({target: (cmd, payload)}, period_ms)
+
+    @staticmethod
+    def _valid_cyclic_payload(cmd, payload):
+        if cmd not in CYCLIC_CMDS or len(payload) not in (4, 8):
+            return False
+        key, extra = {JmCmd.ETHERCAT_CSP: ('pos', 'vel_ff'),
+                      JmCmd.ETHERCAT_CSV: ('vel', 'acc'),
+                      JmCmd.ETHERCAT_CST: ('torque', 'slope')}[cmd]
+        vals = struct.unpack('<f' if len(payload) == 4 else '<ff', payload)
+        pack_setpoint(cmd, dict(zip((key, extra), vals)))
+        return True
+
+    def start_cyclic_group(self, targets: dict, period_ms: float = 1.0) -> bool:
+        """targets={node_id: (cmd, payload)}; send all nodes, then one SYNC.
+
+        This is a transport API. The caller validates each node's first ACK.
+        Cached firmware latches on SYNC; ordinary firmware applies on arrival.
+        """
+        try:
+            period_ms = validate_period(period_ms)
+            targets = {int(node): (int(cmd), bytes(payload))
+                       for node, (cmd, payload) in targets.items()}
+            valid = (targets and all(1 <= node <= 127 and self._valid_cyclic_payload(cmd, payload)
+                                    for node, (cmd, payload) in targets.items()))
+        except (ValueError, TypeError, OverflowError, struct.error):
+            return False
+        if not self.is_open() or not valid or self.get_cyclic_stats().get('running'):
+            return False
+        if not self._fd_mode:
+            cycle_bits = sum(self._estimate_frame_bits(len(payload), True)
+                             for _cmd, payload in targets.values())
+            cycle_bits += self._estimate_frame_bits(1, True)  # one SYNC per group
+            feedback_bits_s = len(targets) * self._estimate_frame_bits(8, True) * 200
+            if (cycle_bits * 1000 / period_ms + feedback_bits_s) > self._bitrate * 0.8:
+                self.error_occurred.emit('周期组估算 CAN 占用超过 80%，请增大发送周期或减少轴数')
+                return False
+        self.stop_cyclic()
+        if self._cyclic_thread is not None and self._cyclic_thread.is_alive():
+            return False
+        with self._cyclic_lock:
+            self._cyclic_targets = targets
+            self._cyclic_period_s = period_ms * 0.001
+            self._cyclic_stats = {
+                'running': True, 'sent': 0, 'failed': 0, 'missed': 0,
+                'period_ms': period_ms, 'last_error': '', 'nodes': list(targets),
+            }
+        self._cyclic_stop.clear()
+        self._cyclic_thread = threading.Thread(
+            target=self._cyclic_loop, name='CanCyclic', daemon=True)
+        self._cyclic_thread.start()
+        return True
+
+    def update_cyclic(self, payload: bytes) -> bool:
+        with self._cyclic_lock:
+            if not self._cyclic_stats.get('running') or len(self._cyclic_targets) != 1:
+                return False
+            node = next(iter(self._cyclic_targets))
+        return self.update_cyclic_group({node: payload})
+
+    def update_cyclic_group(self, payloads: dict) -> bool:
+        with self._cyclic_lock:
+            if not self._cyclic_stats.get('running'):
+                return False
+            try:
+                updated = dict(self._cyclic_targets)
+                for node, payload in payloads.items():
+                    cmd, _old = updated[node]
+                    if not self._valid_cyclic_payload(cmd, payload):
+                        return False
+                    updated[node] = (cmd, bytes(payload))
+            except (KeyError, ValueError, TypeError, struct.error):
+                return False
+            self._cyclic_targets = updated
+            return True
+
+    def stop_cyclic(self):
+        thread = self._cyclic_thread
+        if thread is None:
+            return
+        self._cyclic_stop.set()
+        if thread is not threading.current_thread():
+            thread.join(timeout=1.0)
+        # Never reuse an Event while an old sender can still observe it.
+        if not thread.is_alive():
+            self._cyclic_thread = None
+        with self._cyclic_lock:
+            self._cyclic_stats['running'] = False
+
+    def get_cyclic_stats(self) -> dict:
+        with self._cyclic_lock:
+            stats = dict(self._cyclic_stats)
+        stats['running'] = bool(
+            self._cyclic_thread is not None and self._cyclic_thread.is_alive()
+            and stats.get('running', False))
+        return stats
+
+    def _cyclic_loop(self):
+        """周期发送主循环：绝对时基，落后时不追发旧周期。"""
+        with self._cyclic_lock:
+            period = self._cyclic_period_s
+        deadline = time.perf_counter()
+        consecutive_fail = 0
+        counter = 0
+        while not self._cyclic_stop.is_set():
+            with self._cyclic_lock:
+                targets = dict(self._cyclic_targets)
+            ok = True
+            sent = 0
+            for node_id, (cmd, payload) in targets.items():
+                if self._cyclic_stop.is_set():
+                    ok = False
+                    break
+                if not self._send_cyclic_frame(cmd, payload, node_id):
+                    ok = False
+                    break
+                sent += 1
+            if ok and not self._cyclic_stop.is_set():
+                ok = self._send_cyclic_frame(JmCmd.SYNC, bytes([counter]), 0)
+                counter = (counter + 1) & 255
+            with self._cyclic_lock:
+                self._cyclic_stats['sent'] += sent
+                if not ok:
+                    self._cyclic_stats['failed'] += 1
+            consecutive_fail = 0 if ok else consecutive_fail + 1
+            if consecutive_fail >= 3:
+                with self._cyclic_lock:
+                    self._cyclic_stats['last_error'] = '连续3个周期发送失败'
+                    self._cyclic_stats['running'] = False
+                for node_id in targets:
+                    self._send_single(JmCmd.STOP, b'', node_id)
+                self.error_occurred.emit('CAN 周期发送连续失败，已自动停止')
+                break
+            deadline += period
+            wait_s = deadline - time.perf_counter()
+            if wait_s > 0:
+                self._cyclic_stop.wait(wait_s)
+            else:
+                with self._cyclic_lock:
+                    self._cyclic_stats['missed'] += 1
+                # Skip expired slots, then wait for the next future deadline.
+                skipped = int(-wait_s / period) + 1
+                deadline += skipped * period
+                self._cyclic_stop.wait(max(0, deadline - time.perf_counter()))
+        with self._cyclic_lock:
+            self._cyclic_stats['running'] = False
+
+    def _send_cyclic_frame(self, cmd: int, payload: bytes,
+                           node_id: int | None) -> bool:
+        if not self.is_open():
+            return False
+        if len(payload) <= self._single_max() and self._is_valid_single_length(len(payload)):
+            return self._send_single(cmd, payload, node_id)
+        return self._send_multi(cmd, payload, node_id)
 
     # ---------------- MIT 压缩 ----------------
     @staticmethod
@@ -882,6 +1057,8 @@ class CanTransport(Transport):
     def set_motor_id(self, node_id: int) -> bool:
         """切换当前单播目标和接收软件过滤地址, 不重启物理总线。"""
         if not 1 <= int(node_id) <= 127:
+            return False
+        if self.get_cyclic_stats().get('running'):
             return False
         self._motor_id = int(node_id)
         return True
