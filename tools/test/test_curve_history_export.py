@@ -4,6 +4,7 @@ from collections import deque
 import os
 from pathlib import Path
 import random
+import struct
 import sys
 import tempfile
 import unittest
@@ -225,6 +226,53 @@ class PanelTests(unittest.TestCase):
         self.assertLessEqual(xs[-1], 40)
         panel.hide()
         self.assertFalse(panel._timer.isActive())
+
+    def test_debug_dwt_displays_microseconds_and_preserves_raw_csv(self):
+        panel = self.panel(DebugPlotWindow)
+        panel.MAX_POINTS = 32
+        legacy = [0.0] * 32
+        legacy[2], legacy[25] = 12.5, 1234.0
+        trace = [0.0] * 32
+        trace[0], trace[1] = 99.51, 79.51
+        span = struct.pack('<I', 0x00800000 + (100 << 15) + 440)
+        trace[2] = struct.unpack('<f', span)[0]
+        trace[25:32] = [170_000_000, 0x557, 1234, 5678, 16917, 13517, 0x445754]
+        later = trace.copy()
+        later[25], later[26] = 85_000_000, 0x550
+        panel.feed_debug_batch([legacy, (), trace, later])
+        panel.show()
+        app.processEvents()
+        panel._timer.stop()
+
+        self.assertEqual(panel._plot.getAxis('left').labelText, '耗时 (µs)')
+        x, y = panel._curves['dbg_2'].getData()
+        np.testing.assert_array_equal(x, [2, 3])
+        np.testing.assert_allclose(y, [2, 4], rtol=1e-6)
+        self.assertEqual(len(panel._plot.legend.items), 25)
+        self.assertLess(panel._plot.viewRange()[1][1], 150)
+        self.assertFalse(panel._any_dirty())
+        hover = panel._hover_values(2.4, 0)
+        self.assertIn('拍 7', hover)
+        self.assertIn('DBG_2 = 2.0000 µs', hover)
+        self.assertIn('DBG_13 = —', hover)
+        self.assertNotIn('DBG_25', hover)
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'dwt.csv'
+            panel._write_csv(path)
+            rows = {(int(row['data_point']), int(row['channel'])): float(row['value'])
+                    for row in read_csv(path)}
+            self.assertEqual(struct.pack('<f', rows[2, 2]), span)
+            self.assertEqual(rows[2, 25], 170_000_000)
+            self.assertEqual(rows[2, 31], 0x445754)
+            self.assertEqual(rows[0, 25], 1234.0)
+
+        panel._chk_follow.setChecked(False)
+        panel._plot.setXRange(0, 1, padding=0)
+        panel._refresh(force=True)
+        self.assertEqual(panel._plot.getAxis('left').labelText, '调试值')
+        self.assertEqual(len(panel._plot.legend.items), 32)
+        np.testing.assert_array_equal(panel._curves['dbg_25'].getData()[1], [1234.0])
 
     def test_power_toolbars_use_one_row(self):
         panel = self.panel(PowerPanel)

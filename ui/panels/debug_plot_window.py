@@ -26,6 +26,28 @@ except Exception:
     pg = None
 
 
+# 同拍 DWT 报文布局与 dev_dwt_isr_trace_export 一致。
+_DWT_FIRST_SPAN = 2
+_DWT_CLOCK = 25
+_DWT_METADATA = 26
+_DWT_MARKER = 31
+_DWT_MAGIC = 0x445754
+_DWT_SPAN_BASE = 0x00800000
+_DWT_TICK_MASK = 0x7FFF
+
+
+def _dwt_duration_us(encoded: np.ndarray, us_per_tick: np.ndarray) -> np.ndarray:
+    """按 f32 位型还原起止周期，0 表示本拍未打点。"""
+    bits = encoded.view(np.uint32)
+    spans = bits - _DWT_SPAN_BASE
+    starts, ends = spans >> 15, spans & _DWT_TICK_MASK
+    valid = (bits >= _DWT_SPAN_BASE) & (starts <= _DWT_TICK_MASK) & (starts <= ends)
+    durations = np.zeros_like(encoded)
+    durations[valid] = (ends[valid] - starts[valid]) * us_per_tick[valid]
+    durations[~valid & (bits != 0)] = np.nan
+    return durations
+
+
 def _gen_debug_palette():
     """按黄绿蓝取对角中间值方法生成颜色表.
 
@@ -136,6 +158,7 @@ class DebugPlotWindow(QWidget):
         self._latest_idx: float | None = None
         self._auto_range_counter: int = 0
         self._setting_x = False
+        self._show_dwt = False
 
         self._build()
 
@@ -205,7 +228,7 @@ class DebugPlotWindow(QWidget):
 
         self._btn_export = QPushButton("导出 CSV")
         self._btn_export.setFixedHeight(22)
-        self._btn_export.setToolTip("导出全部缓存通道，包括隐藏曲线；每行记录数据点、通道号、名称和值")
+        self._btn_export.setToolTip("导出全部原始调试通道，包括 DWT 拍号和起止周期")
         self._btn_export.clicked.connect(self._on_export_csv)
         bar.addWidget(self._btn_export)
 
@@ -375,7 +398,8 @@ class DebugPlotWindow(QWidget):
             pen = pg.mkPen(_debug_color(i), width=2)
             display = self._get_display_name(i)
             # plot(name=display) 会自动将曲线添加到 legend
-            curve = self._plot.plot([], [], pen=pen, name=display)
+            curve = self._plot.plot([], [], pen=pen,
+                                    name=display if i < self._display_channel_count() else None)
             self._curves[name] = curve
 
         # 通道数 >= 1 时显示图例
@@ -410,7 +434,8 @@ class DebugPlotWindow(QWidget):
                 self._plot.removeItem(old_curve)
             display = self._get_display_name(i)
             pen = pg.mkPen(_debug_color(i), width=2)
-            curve = self._plot.plot([], [], pen=pen, name=display)
+            curve = self._plot.plot([], [], pen=pen,
+                                    name=display if i < self._display_channel_count() else None)
             self._curves[name] = curve
         if self._plot.legend is not None:
             self._plot.legend.setVisible(
@@ -487,6 +512,7 @@ class DebugPlotWindow(QWidget):
             return
         for curve in self._curves.values():
             curve.setData([], [])
+        self._set_dwt_display(False)
 
     # ------------------------------------------------------------------
     # 核心刷新
@@ -498,10 +524,57 @@ class DebugPlotWindow(QWidget):
                 return True
         return False
 
-    @staticmethod
-    def _slice_x_range(buf: _SeriesBuffer, x_min=None, x_max=None):
-        """读取指定 X 范围的数据，支持非跟随模式回看历史。"""
-        return buf.arrays_view(x_min, x_max)
+    def _display_channel_count(self) -> int:
+        return min(self._channel_count, _DWT_CLOCK) if self._show_dwt else self._channel_count
+
+    def _set_dwt_display(self, enabled: bool) -> bool:
+        if enabled == self._show_dwt:
+            return False
+        self._show_dwt = enabled
+        self._plot.setLabel('left', '耗时 (µs)' if enabled else '调试值')
+        self._hover_label.setVisible(False)
+        legend = self._plot.legend
+        for channel in range(_DWT_CLOCK, self._channel_count):
+            curve = self._curves[f"dbg_{channel}"]
+            if enabled:
+                curve.setData([], [])
+                if legend is not None:
+                    legend.removeItem(curve)
+            elif legend is not None:
+                legend.addItem(curve, self._get_display_name(channel))
+        return True
+
+    def _dwt_trace(self, x_min, x_max):
+        """读取同一数据点的 DWT 标记和换算比例。普通调试帧直接绘制原值。"""
+        marker = self._buffers.get(f"dbg_{_DWT_MARKER}")
+        if marker is None:
+            return None
+        points, tags = marker.arrays_view(x_min, x_max)
+        dwt_points = points[tags == _DWT_MAGIC]
+        if not len(dwt_points):
+            return None
+        clock_points, clocks = self._buffers[f"dbg_{_DWT_CLOCK}"].arrays_view(x_min, x_max)
+        _, dwt_matches, clock_matches = np.intersect1d(dwt_points, clock_points,
+                                                       assume_unique=True, return_indices=True)
+        clocks = clocks[clock_matches]
+        valid = clocks >= 1
+        us_per_tick = np.full(dwt_points.shape, np.nan, dtype=np.float32)
+        us_per_tick[dwt_matches[valid]] = 1_000_000.0 / clocks[valid]
+        return dwt_points, us_per_tick
+
+    def _display_series(self, channel: int, x_min, x_max, trace):
+        points, values = self._buffers[f"dbg_{channel}"].arrays_view(x_min, x_max)
+        if trace is None:
+            return points, values
+        trace_points, us_per_tick = trace
+        if not np.array_equal(points, trace_points):
+            points, matches, trace_matches = np.intersect1d(points, trace_points, assume_unique=True,
+                                                          return_indices=True)
+            values = values[matches]
+            us_per_tick = us_per_tick[trace_matches]
+        if channel >= _DWT_FIRST_SPAN:
+            values = _dwt_duration_us(values, us_per_tick)
+        return points, values
 
     def _refresh(self, force: bool = False):
         if pg is None or not self.isVisible() or (self._paused and not force):
@@ -526,13 +599,21 @@ class DebugPlotWindow(QWidget):
             if view_min is not None and view_max is not None and view_max < view_min:
                 view_min, view_max = view_max, view_min
 
-        for name, buf in self._buffers.items():
+        trace = self._dwt_trace(view_min, view_max)
+        if self._set_dwt_display(trace is not None):
+            force = True
+        if trace is not None:
+            # 元数据已用于解码，不需要等曲线刷新后再清除脏标记。
+            for channel in range(_DWT_CLOCK, self._channel_count):
+                self._buffers[f"dbg_{channel}"].dirty = False
+        for channel in range(self._display_channel_count()):
+            name = f"dbg_{channel}"
+            buf = self._buffers[name]
             if force or buf.dirty:
-                curve = self._curves.get(name)
-                if curve is None or not curve.isVisible():
+                curve = self._curves[name]
+                if not curve.isVisible():
                     continue
-                ts, ys = self._slice_x_range(
-                    buf, view_min, view_max)
+                ts, ys = self._display_series(channel, view_min, view_max, trace)
                 if len(ts) == 0:
                     curve.setData([], [])
                     buf.dirty = False
@@ -554,23 +635,21 @@ class DebugPlotWindow(QWidget):
             self._auto_range_counter += 1
             if self._auto_range_counter >= self._AUTO_RANGE_EVERY or force:
                 self._auto_range_counter = 0
-                self._auto_range_y(
-                    tail_min if follow else view_min,
-                    view_max if not follow else view_max)
+                self._auto_range_y(view_min, view_max, trace)
 
     def _on_manual_range(self, *_):
         if not self._setting_x:
             self._chk_follow.setChecked(False)
             self._refresh(force=True)
 
-    def _auto_range_y(self, idx_min: float | None, idx_max: float | None = None):
+    def _auto_range_y(self, idx_min: float | None, idx_max: float | None, trace):
         y0 = None
         y1 = None
-        for name, buf in self._buffers.items():
-            curve = self._curves.get(name)
-            if curve is None or not curve.isVisible():
+        for channel in range(self._display_channel_count()):
+            curve = self._curves[f"dbg_{channel}"]
+            if not curve.isVisible():
                 continue
-            _ts, ys = self._slice_x_range(buf, idx_min, idx_max)
+            _ts, ys = self._display_series(channel, idx_min, idx_max, trace)
             if not len(ys):
                 continue
             # 缺失通道或无效遥测值以 NaN 表示，不能参与坐标范围计算。
@@ -618,7 +697,9 @@ class DebugPlotWindow(QWidget):
         self._hover_label.setPos(x, y)
 
     def _hover_values(self, x: float, _y: float) -> str:
-        parts = [f"<b>点</b> = {int(x) if x == x else 0}"]
+        if self._show_dwt:
+            return self._hover_dwt(int(round(x)) if np.isfinite(x) else 0)
+        parts = [f"<b>点</b> = {int(x) if np.isfinite(x) else 0}"]
         for i in range(self._channel_count):
             name = f"dbg_{i}"
             buf = self._buffers.get(name)
@@ -628,6 +709,28 @@ class DebugPlotWindow(QWidget):
             display = self._get_display_name(i)
             val_text = "--" if val is None or not np.isfinite(val) else f"{val:.4f}"
             parts.append(f"{display} = {val_text}")
+        return "<div style='color:#F5F5F5;'>" + "<br/>".join(parts) + "</div>"
+
+    def _hover_dwt(self, point: int) -> str:
+        parts = [f"<b>点</b> = {point}"]
+        trace = self._dwt_trace(point, point)
+        if trace is None:
+            parts.append("无同拍 DWT 数据")
+        else:
+            _, metadata = self._buffers[f"dbg_{_DWT_METADATA}"].arrays_view(point, point)
+            if len(metadata):
+                parts[0] += f" · 拍 {int(metadata[0]) & 0xF}"
+            for channel in range(self._display_channel_count()):
+                _, values = self._buffers[f"dbg_{channel}"].arrays_view(point, point)
+                value = "—"
+                if len(values):
+                    if channel < _DWT_FIRST_SPAN:
+                        value = f"{values[0]:.4f} µs"
+                    elif values[0] != 0:
+                        duration = _dwt_duration_us(values, trace[1])[0]
+                        if np.isfinite(duration):
+                            value = f"{duration:.4f} µs"
+                parts.append(f"{self._get_display_name(channel)} = {value}")
         return "<div style='color:#F5F5F5;'>" + "<br/>".join(parts) + "</div>"
 
     # ------------------------------------------------------------------
