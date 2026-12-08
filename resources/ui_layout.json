@@ -15,12 +15,12 @@
       "y": -8
     },
     "right_splitter": [
-      1313,
-      0
+      341,
+      127
     ],
     "main_splitter": [
-      350,
-      2184
+      316,
+      316
     ],
     "log_splitter_sizes": [
       341,
@@ -649,7 +649,9 @@
       "current_cmd": 20,
       "fields": {
         "vel_ref": 12.0
-      }
+      },
+      "cyclic_period_ms": 1.0,
+      "cyclic_from_current": true
     },
     "window": [
       1438,
