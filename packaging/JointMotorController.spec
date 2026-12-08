@@ -148,12 +148,14 @@ exe = EXE(
     [],
     name=os.environ.get('JM_BUILD_NAME', 'JointMotorController'),
     version=os.environ.get('JM_VERSION_FILE'),
+    icon=os.path.join(_RES_USE, 'pic', 'jmstudio.ico'),
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
     upx=False,                 # UPX 对 Qt/Python 压缩收益小且拖慢启动, 关闭
     upx_exclude=[],
-    runtime_tmpdir=None,
+    # Use an app-specific directory created by the Windows bootloader.
+    runtime_tmpdir=r'%LOCALAPPDATA%\JMStudio\Runtime',
     console=False,          # GUI 应用, 不显示控制台窗口(排障时临时改为 True 捕获错误)
     disable_windowed_traceback=False,
     argv_emulation=False,

@@ -12,8 +12,8 @@ import main as application
 
 
 if os.environ.get("JM_PACKAGE_SMOKE_TEST") == "1":
-    from PyQt6.QtCore import QTimer
-    from PyQt6.QtWidgets import QApplication, QMainWindow
+    from PyQt6.QtCore import Qt, QTimer
+    from PyQt6.QtWidgets import QApplication, QMainWindow, QPushButton
 
     def verify_can(app):
         import can
@@ -91,6 +91,7 @@ if os.environ.get("JM_PACKAGE_SMOKE_TEST") == "1":
         def verify_package(self):
             report = {"result": "failed", "version": application.APP_VERSION,
                       "platform": sys.platform}
+            restart = os.environ.get("JM_PACKAGE_SMOKE_RESTART") == "1"
             try:
                 from jmproto import get_registry
                 from ui import layout_store, preset_store
@@ -98,9 +99,23 @@ if os.environ.get("JM_PACKAGE_SMOKE_TEST") == "1":
                 windows = [w for w in self.topLevelWidgets()
                            if isinstance(w, QMainWindow) and w.isVisible()]
                 assert windows, "Main window was not created"
+                assert not self.windowIcon().pixmap(32, 32).isNull(), "Application icon was not loaded"
                 registry = get_registry()
                 assert registry.commands and registry.params, "Protocol CSVs missing"
                 assert getattr(sys, "frozen", False), "Must test the frozen executable"
+                if sys.platform == "win32":
+                    report["extraction_base"] = str(Path(sys._MEIPASS).parent)
+                    torque_button = next((button for button in windows[0].findChildren(QPushButton)
+                                          if button.text() == "扭矩采集"), None)
+                    assert torque_button is not None and torque_button.isVisible(), "Torque entry is missing"
+                    torque_button.click()
+                    torque = windows[0]._torque_window
+                    assert torque is not None and torque.isVisible(), "Torque window did not open"
+                    assert torque._pin.isChecked() == restart, "Torque pin setting was not restored"
+                    torque._pin.setChecked(True)
+                    assert torque.windowFlags() & Qt.WindowType.WindowStaysOnTopHint
+                    torque.close()
+                    report["torque_window"] = {"opened": True, "always_on_top": True}
                 from ui.panels.connection_panel import ConnectionPanel
                 panels = windows[0].findChildren(ConnectionPanel)
                 assert panels and panels[0]._combo_transport.findData("can") >= 0
@@ -138,7 +153,7 @@ if os.environ.get("JM_PACKAGE_SMOKE_TEST") == "1":
                           else Path(os.environ["XDG_CONFIG_HOME"]) / "jm-studio")
                 assert Path(layout_store.path()).parent == config
                 assert Path(preset_store.path()).parent == config
-                if os.environ.get("JM_PACKAGE_SMOKE_RESTART") == "1":
+                if restart:
                     assert layout_store.get_meta("package_smoke") == "persisted"
                     assert preset_store.get("smoke")["label"] == "smoke"
                 assert layout_store.set_meta("package_smoke", "persisted")
@@ -148,8 +163,7 @@ if os.environ.get("JM_PACKAGE_SMOKE_TEST") == "1":
                 screenshot = os.environ.get("JM_PACKAGE_SMOKE_SCREENSHOT")
                 if screenshot:
                     assert windows[0].grab().save(screenshot), "Screenshot failed"
-                report.update(result="passed", restart=os.environ.get(
-                    "JM_PACKAGE_SMOKE_RESTART") == "1", commands=len(registry.commands),
+                report.update(result="passed", restart=restart, commands=len(registry.commands),
                     parameters=len(registry.params), window_title=windows[0].windowTitle())
                 if sys.stdout is not None:
                     print("JM_PACKAGE_SMOKE_OK: GUI, CSVs, CAN TX/RX, settings, presets",

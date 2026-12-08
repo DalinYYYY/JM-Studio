@@ -32,7 +32,7 @@ def windows_smoke(executable, work, docs, version):
     for name in ("Roaming", "Local", "tmp"):
         (home / name).mkdir(parents=True, exist_ok=True)
     env = dict(os.environ, APPDATA=str(home / "Roaming"), LOCALAPPDATA=str(home / "Local"),
-               TEMP=str(home / "tmp"), TMP=str(home / "tmp"), JM_PACKAGE_SMOKE_TEST="1",
+               JM_PACKAGE_SMOKE_TEST="1",
                JM_PACKAGE_SMOKE_REPORT=str(home / "result.json"),
                JM_PACKAGE_SMOKE_SCREENSHOT=str(docs / f"Windows_{version}.png"))
     startup = subprocess.STARTUPINFO()
@@ -40,6 +40,8 @@ def windows_smoke(executable, work, docs, version):
     startup.wShowWindow = 0
     reports = []
     for restart in (False, True):
+        # The restart also checks that the bootloader tolerates invalid TEMP/TMP.
+        env["TEMP"] = env["TMP"] = str(home / ("missing-temp" if restart else "tmp"))
         env["JM_PACKAGE_SMOKE_RESTART"] = "1" if restart else "0"
         result_path = home / "result.json"
         result_path.unlink(missing_ok=True)
@@ -50,6 +52,8 @@ def windows_smoke(executable, work, docs, version):
         report = json.loads(result_path.read_text(encoding="utf-8"))
         if result.returncode or report["result"] != "passed" or report["version"] != version:
             raise RuntimeError(f"Windows package smoke failed: {report}")
+        if Path(report["extraction_base"]) != home / "Local" / "JMStudio" / "Runtime":
+            raise RuntimeError(f"Windows package extracted outside its runtime directory: {report}")
         if report["can"]["backend"] != "pcan" or not report["can"].get("pcan_dll_loaded"):
             raise RuntimeError(f"Frozen PCAN backend is unavailable: {report}")
         reports.append(report)

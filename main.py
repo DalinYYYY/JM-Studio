@@ -20,7 +20,7 @@ warnings.filterwarnings("ignore", message=".*uptime library not available.*")
 
 from PyQt6.QtWidgets import QApplication
 from PyQt6.QtCore import Qt
-from PyQt6.QtGui import QFont, QFontDatabase
+from PyQt6.QtGui import QFont, QFontDatabase, QIcon
 
 # 启动时加载功能开关(触发单例缓存), 控制是否加载特定功能模块
 from ui import feature_flags
@@ -62,6 +62,7 @@ def main():
     app = QApplication(qt_argv)
     app.setApplicationName(APP_NAME)
     app.setApplicationVersion(APP_VERSION)
+    app.setWindowIcon(QIcon(os.path.join(os.path.dirname(__file__), "resources", "pic", "log_ioc.png")))
 
     # 设置默认字体(等宽字体用于数据显示)
     font_family = "Microsoft YaHei UI"
