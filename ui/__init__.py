@@ -5,7 +5,7 @@
 """
 
 APP_NAME = "JM Studio"
-APP_VERSION = "1.4.9"
+APP_VERSION = "1.4.27"
 
 from .main_window import MainWindow
 
