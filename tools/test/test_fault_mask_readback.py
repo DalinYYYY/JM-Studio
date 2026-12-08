@@ -140,6 +140,43 @@ assert all(cmd == int(jp.JmCmd.MOTOR_INFO_READ) for cmd, _ in transport.frames)
 panel.apply_theme()
 assert count('unknown') == 0 and count('green') == len(implemented) - 2
 
+# 0x4201 (I_UNBALANCE) must be synced with firmware fault table: stage=1, STOP_IDLE, PID156 bit 11.
+unbalance = jp.fault_code_lookup(0x4201)
+assert unbalance is not None and unbalance['alias'] == 'I_UNBALANCE'
+assert unbalance['stage'] == '1' and unbalance['handling'] == 'STOP_IDLE'
+assert unbalance['level'] == '异常级' and unbalance['level_bit'] == 11
+assert panel._HEAT_GREEN in panel._heat_cells[(156, 11)].styleSheet()
+# Complete the pending history pull from line 93 before issuing the next 0xAA/0xAB cycle.
+panel.on_detail_received(fd.TYPE_HISTORY, 0, fd.FaultRecord(code=0x4106, status=2, count=1))
+panel.on_summary_received(fd.FaultSummary(top_code=0x4201, active_cnt=1,
+    hist_cnt=2, compat_mask=0, level_active=fd.LEVEL_EXCEPTION_BIT))
+panel.on_detail_received(fd.TYPE_ACTIVE, 0, fd.FaultRecord(code=0x4201, status=1, count=1, value=12.5))
+panel.on_detail_received(fd.TYPE_HISTORY, 0, fd.FaultRecord(code=0x4201, status=2, count=1, value=12.5))
+panel.on_detail_received(fd.TYPE_HISTORY, 1, fd.FaultRecord(code=0x4106, status=2, count=1))
+assert panel._HEAT_RED in panel._heat_cells[(156, 11)].styleSheet()
+assert panel._HEAT_GREEN in panel._heat_cells[(154, 20)].styleSheet()
+panel.on_summary_received(fd.FaultSummary(top_code=0, active_cnt=0, hist_cnt=2, compat_mask=0, level_active=0))
+panel.on_detail_received(fd.TYPE_HISTORY, 0, fd.FaultRecord(code=0x4201, status=2, count=1, value=12.5))
+panel.on_detail_received(fd.TYPE_HISTORY, 1, fd.FaultRecord(code=0x4106, status=2, count=1))
+values_mask = dict(values)
+values_mask[156] &= ~(1 << 11)
+panel._on_read_all_status()
+for pid in range(154, 160):
+    reply(jp.JmCmd.MOTOR_INFO_READ, pid, values_mask[pid])
+reply(jp.JmCmd.MOTOR_INFO_READ, 128, 1)
+assert panel._HEAT_BLUE in panel._heat_cells[(156, 11)].styleSheet()
+# Restore original state for screenshot/disconnect checks below.
+panel._on_read_all_status()
+for pid in range(154, 160):
+    reply(jp.JmCmd.MOTOR_INFO_READ, pid, values[pid])
+reply(jp.JmCmd.MOTOR_INFO_READ, 128, 1)
+panel.on_summary_received(fd.FaultSummary(top_code=0x4106, active_cnt=1,
+    hist_cnt=2, compat_mask=0x400, level_active=1))
+panel.on_detail_received(fd.TYPE_ACTIVE, 0, fd.FaultRecord(code=0x4106, status=1, count=1))
+panel.on_detail_received(fd.TYPE_HISTORY, 0, fd.FaultRecord(code=0x4201, status=2, count=1, value=12.5))
+panel.on_detail_received(fd.TYPE_HISTORY, 1, fd.FaultRecord(code=0x4106, status=2, count=1))
+assert count('unknown') == 0 and count('green') == len(implemented) - 2
+
 output = os.environ.get("FAULT_MASK_UI_SCREENSHOT")
 if output:
     panel.resize(1477, 760)
