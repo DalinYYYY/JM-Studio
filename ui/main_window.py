@@ -47,6 +47,7 @@ from ui.panels.fault_info_panel import FaultInfoPanel
 from ui.panels.bode_sweep_panel import BodeSweepPanel
 from ui.panels.motor3d_panel import Motor3DPanel
 from ui.panels.debug_plot_window import DebugPlotWindow
+from ui.panels.torque_acquisition_window import TorqueAcquisitionWindow
 from ui.csv_load_dialog import CsvLoadDialog
 from ui.can_device_manager import CanDeviceManagerDialog
 from ui.theme import theme
@@ -87,6 +88,7 @@ class MainWindow(QMainWindow):
         self._pending_virtual_mode = False
         # 调试通道窗口
         self._debug_window: DebugPlotWindow | None = None
+        self._torque_window: TorqueAcquisitionWindow | None = None
         # 最近一次调试窗口配置；关闭窗口后仍保留位置、缩放和通道名称。
         self._debug_window_opts: dict = {}
         self._logo_path = Path(__file__).resolve().parent.parent / "resources" / "pic" / "log_ioc.png"
@@ -978,6 +980,10 @@ class MainWindow(QMainWindow):
         self._btn_can_send.setEnabled(False)
         self._apply_menu_button_style(self._btn_can_send)
         layout.addWidget(self._btn_can_send, 4, 0, 1, 2)
+        btn_torque = QPushButton("扭矩采集")
+        btn_torque.clicked.connect(self._show_torque_acquisition)
+        self._apply_menu_button_style(btn_torque)
+        layout.addWidget(btn_torque, 5, 0, 1, 2)
         # 注: 标定操作历史开关已移到标定结果保存按钮同行最右 (CalibrationPanel 内部)
         return grp
 
@@ -1726,6 +1732,9 @@ class MainWindow(QMainWindow):
                 self._pending_virtual_mode = False
             return
         # 真实串口: 若当前是虚拟/CAN 传输, 换回串口传输
+        if self._torque_window is not None and self._torque_window.uses_port(port):
+            self.statusBar().showMessage("该串口正用于扭矩采集", 5000)
+            return
         if self._client.transport.name != "serial":
             self._switch_transport(SerialTransport(), "串口(UART)")
         if self._client.open(port=port, baudrate=baud):
@@ -1829,6 +1838,22 @@ class MainWindow(QMainWindow):
                 self._cache_debug_window_opts()
                 self._debug_window.close()
                 self._debug_window = None
+
+    def _motor_serial_port(self) -> str:
+        if self._client.transport.name == "serial" and self._client.is_open():
+            return self._cur_port
+        return ""
+
+    def _show_torque_acquisition(self):
+        if self._torque_window is None:
+            self._torque_window = TorqueAcquisitionWindow(self._motor_serial_port)
+            self._torque_window.setWindowIcon(self.windowIcon())
+        if self._torque_window.isMinimized():
+            self._torque_window.showNormal()
+        else:
+            self._torque_window.show()
+        self._torque_window.raise_()
+        self._torque_window.activateWindow()
 
     def _cache_debug_window_opts(self):
         """保存调试窗口当前设置，供关闭窗口后重新打开或退出时使用。"""
@@ -1944,6 +1969,10 @@ class MainWindow(QMainWindow):
             self._reconnect_timer.stop()
             self._reconnect_attempts = 0
             return
+        p = self._last_connect_params
+        if (p["type"] == "serial" and self._torque_window is not None
+                and self._torque_window.uses_port(p["port"])):
+            return
         self._reconnect_attempts += 1
         if self._reconnect_attempts > self._reconnect_max_attempts:
             self._reconnect_timer.stop()
@@ -1952,7 +1981,6 @@ class MainWindow(QMainWindow):
                 f"停止自动重连, 请手动检查设备后重连")
             self.statusBar().showMessage("自动重连失败, 请手动重连")
             return
-        p = self._last_connect_params
         try:
             if p["type"] == "serial":
                 ok = self._client.open(port=p["port"], baudrate=p["baud"])
@@ -3572,6 +3600,8 @@ class MainWindow(QMainWindow):
 
     # ==================== 退出 ====================
     def closeEvent(self, event):
+        if self._torque_window is not None:
+            self._torque_window.close()
         # 保存用户设置到本地(波特率/缓存/遥测/日志开关与选项)
         try:
             layout_store.set_meta("settings", self._collect_settings())
