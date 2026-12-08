@@ -106,7 +106,7 @@ _CALIB_RESULT_MAP = {
     (0x90, 5): [],                  # 母线电压 -> motor_info 无字段
     (0x90, 6): [40],                # 死区特性 -> dead_time_ns
     # L2 电机电气身份 (0x91)
-    (0x91, 1): [19],                # 相序 -> direction
+    (0x91, 1): [19, 36],            # 相序方向、编码器方向
     (0x91, 2): [17],                # 极对数 -> pole_pairs
     (0x91, 3): [20],                # R 相电阻 -> phase_resistance
     (0x91, 4): [21],                # Ld -> phase_inductance_d
@@ -114,7 +114,7 @@ _CALIB_RESULT_MAP = {
     (0x91, 6): [23],                # flux -> flux_linkage
     # L3 编码器校准 (0x92)
     (0x92, 1): [38, 37],            # 零位 -> elec_angle_bias, enc_offset
-    (0x92, 2): [36],                # 方向 -> enc_direction
+    (0x92, 2): [36, 19],            # 编码器方向、相序方向
     (0x92, 3): [],                  # 线性度 -> 固件内部表格
     (0x92, 4): [],                  # 正余弦/旋变 -> 固件内部
     (0x92, 5): [],                  # 多圈零点 -> motor_info 无字段

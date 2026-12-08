@@ -326,6 +326,9 @@ class CalibDetail(IntEnum):
     COG_NOT_STABLE = 18
     COG_ENCODER_JUMP = 19
     COG_SPEED_LIMIT = 20
+    ENCODER_SAMPLE = 21
+    ENCODER_TRAVEL = 22
+    ENCODER_PHASE_MISMATCH = 23
 
 
 CALIB_DETAIL_CN = {
@@ -350,6 +353,9 @@ CALIB_DETAIL_CN = {
     CalibDetail.COG_NOT_STABLE: "齿槽标定起步、换向或减速未稳定",
     CalibDetail.COG_ENCODER_JUMP: "齿槽标定编码器角度持续跳变",
     CalibDetail.COG_SPEED_LIMIT: "齿槽标定PLL机械速度连续超限10ms",
+    CalibDetail.ENCODER_SAMPLE: "原始编码器角无效或对齐后仍在移动",
+    CalibDetail.ENCODER_TRAVEL: "正反机械位移不足、不对称或回程未闭合",
+    CalibDetail.ENCODER_PHASE_MISMATCH: "编码器方向与本轮相序辨识相反",
 }
 
 
